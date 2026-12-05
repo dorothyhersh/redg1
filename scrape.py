@@ -114,7 +114,7 @@ def add_creator_paths(paths):
     known = set(creators["creator_path"])
     added = 0
     for h in paths:
-        if len(creators) >= TARGET_CREATORS:
+        if MODE != "seed" and len(creators) >= TARGET_CREATORS:
             break
         if not h or not h.startswith("/users/") or h in known:
             continue
@@ -298,7 +298,7 @@ def paths_from_seed():
 
 async def get_creator_paths():
     need = TARGET_CREATORS - len(creators)
-    if need <= 0:
+    if MODE != "seed" and need <= 0:
         print("creator target already met")
         return
     if MODE == "discover":
@@ -409,6 +409,9 @@ async def run():
 
     need_fix = set(videos.loc[bad_thumb_mask(), "creator_path"])
     pending = creators[(creators.status != "done") | creators.creator_path.isin(need_fix)]["creator_path"].tolist()
+    if MODE == "seed":                      # seed mode = only the creators you listed
+        wanted = set(paths_from_seed())
+        pending = [p for p in pending if p in wanted]
     print("creators to process:", len(pending))
 
     async with async_playwright() as p:
