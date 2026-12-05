@@ -19,7 +19,7 @@ on:
         description: "Creators in workbook"
         default: "5"
       max_videos:
-        description: "Videos per creator"
+        description: "Videos per creator (0 = ALL videos)"
         default: "30"
       reset_status:
         description: "Revisit creators already marked done (1 = yes)"
@@ -59,8 +59,8 @@ jobs:
           LIST_PATH: ${{ inputs.list_path || '/creators' }}
           MODE: ${{ inputs.mode || 'discover' }}
           SEED: ${{ inputs.seed || 'kyliedesire1,petrabanx' }}
-          TARGET_CREATORS: ${{ inputs.target_creators || '5' }}
-          MAX_VIDEOS: ${{ inputs.max_videos || '30' }}
+          TARGET_CREATORS: ${{ inputs.target_creators }}
+          MAX_VIDEOS: ${{ inputs.max_videos }}   # 0 = all videos; empty (scheduled run) -> script default 30
           RESET_STATUS: ${{ inputs.reset_status || '0' }}
         run: python scrape.py
 
