@@ -1,24 +1,54 @@
-# --- top of file ---
-import asyncio, re, os, pandas as pd
+import asyncio
+import os
+import re
+import pandas as pd
 from urllib.parse import urljoin
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-# env overrides so the workflow can control settings
-TARGET_CREATORS = int(os.getenv("TARGET_CREATORS", 5))
-MAX_VIDEOS = int(os.getenv("MAX_VIDEOS", 30))
-MODE = os.getenv("MODE", "discover")
-VERIFY_FULL_THUMB = True
+# ================= SETTINGS =================
+# Everything can be overridden with environment variables (used by the GitHub workflow).
+BASE = os.getenv("BASE_URL", "https://www.redgifs.com/explore")
+LIST_URL = BASE + os.getenv("LIST_PATH", "/creators")
 
-# --- VIDEO_COLS: add the new column ---
+MODE = os.getenv("MODE", "discover")                  # "discover" | "seed" | "html"
+SEED = [s for s in os.getenv("SEED", "kyliedesire1,petrabanx").split(",") if s.strip()]
+LIST_HTML = os.getenv("LIST_HTML", "creators.html")
+
+TARGET_CREATORS = int(os.getenv("TARGET_CREATORS", 5))   # total creators in the workbook
+MAX_VIDEOS = int(os.getenv("MAX_VIDEOS", 30))            # videos wanted per creator
+MAX_STALE = 3              # stop after this many scrolls in a row with nothing new
+SCROLL_WAIT_MS = 6000      # how long to wait for new tiles after each scroll
+ATTEMPTS = 3               # reload-and-retry per creator if below target
+FETCH_WATCH_PAGE = os.getenv("FETCH_WATCH_PAGE", "0") == "1"   # open each /watch/ page (slow)
+BLOCK_HEAVY = True
+RESET_STATUS = os.getenv("RESET_STATUS", "0") == "1"     # revisit creators already marked done
+VERIFY_FULL_THUMB = os.getenv("VERIFY_FULL_THUMB", "1") == "1"
+XLSX = "foodies_data.xlsx"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+CREATOR_COLS = ["creator_path", "username", "display_name", "verified", "bio",
+                "avatar_url", "post_count", "followers", "views", "links", "status"]
 VIDEO_COLS = ["creator_path", "video_id", "title", "description", "hashtags",
               "watch_url", "thumbnail_url", "thumbnail_full_url", "uploaded_at"]
 
-# --- TILE_JS: replace with this ---
+SEL = {
+    "display_name": ".creatorInfo .userName",
+    "avatar": ".creatorInfo .profileImage",
+    "stats": ".creatorInfo .profileStats span",
+    "bio": ".creatorInfo .profileBio",
+    "bio_more": ".creatorInfo .profileBioToggle",
+    "social": ".creatorInfo .socialItem a",
+    "tile": ".tileItem",
+}
+
 TILE_JS = """els => els.map(e => {
     const img = e.querySelector('img.thumbnail');
     const srcset = img?.getAttribute('srcset') || '';
     // last srcset entry is normally the largest
-    const best = srcset ? srcset.split(',').map(s => s.trim().split(/\\s+/)[0]).filter(Boolean).pop() : '';
+    const best = srcset
+        ? srcset.split(',').map(s => s.trim().split(/\\s+/)[0]).filter(Boolean).pop()
+        : '';
     return {
         id: e.getAttribute('data-feed-item-id'),
         href: e.querySelector('a.clickArea')?.getAttribute('href'),
@@ -28,7 +58,64 @@ TILE_JS = """els => els.map(e => {
     };
 })"""
 
-# --- new helper (put with the other helpers) ---
+# ================= WORKBOOK (resume) =================
+if os.path.exists(XLSX):
+    creators = pd.read_excel(XLSX, "Creators", dtype=str).fillna("")
+    videos = pd.read_excel(XLSX, "Videos", dtype=str).fillna("")
+else:
+    creators = pd.DataFrame(columns=CREATOR_COLS)
+    videos = pd.DataFrame(columns=VIDEO_COLS)
+
+# migrate older workbooks that lack the new column / have a different order
+for col in VIDEO_COLS:
+    if col not in videos.columns:
+        videos[col] = ""
+videos = videos[VIDEO_COLS]
+for col in CREATOR_COLS:
+    if col not in creators.columns:
+        creators[col] = ""
+creators = creators[CREATOR_COLS]
+
+
+def save():
+    with pd.ExcelWriter(XLSX, engine="openpyxl") as xw:
+        creators.to_excel(xw, sheet_name="Creators", index=False)
+        videos.to_excel(xw, sheet_name="Videos", index=False)
+
+
+# ================= HELPERS =================
+def tags_from(text):
+    return " ".join(sorted(set(t.lower() for t in re.findall(r"#\w+", text or ""))))
+
+
+def stat_num(text):
+    m = re.search(r"([\d,.]+)\s*([KkMm]?)", text or "")
+    if not m:
+        return ""
+    try:
+        n = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return ""
+    n *= {"k": 1_000, "m": 1_000_000}.get(m.group(2).lower(), 1)
+    return str(int(n))
+
+
+def add_creator_paths(paths):
+    global creators
+    known = set(creators["creator_path"])
+    added = 0
+    for h in paths:
+        if len(creators) >= TARGET_CREATORS:
+            break
+        if not h or not h.startswith("/users/") or h in known:
+            continue
+        known.add(h)
+        creators.loc[len(creators)] = [h, h.rsplit("/", 1)[-1], "", "", "", "", "", "", "", "", "pending"]
+        added += 1
+    save()
+    print(f"added {added} new creators; total {len(creators)} (target {TARGET_CREATORS})")
+
+
 def thumb_candidates(url):
     """Likely full-size variants of a '-mobile' thumbnail, best first."""
     if not url:
@@ -38,16 +125,21 @@ def thumb_candidates(url):
     return [f"{root}{ext}", f"{root}-large{ext}", f"{root}-poster{ext}",
             f"{root}-1280x720{ext}"]
 
+
 _thumb_cache = {}
+
+
 async def full_thumb(ctx_request, t):
-    thumb = t.get("thumb") or ""
-    if t.get("thumb_best") and t["thumb_best"] != thumb:
-        return urljoin(BASE, t["thumb_best"])          # page already offers a bigger one
+    """Return the best (largest) thumbnail URL we can confirm for a tile."""
+    thumb = urljoin(BASE, t.get("thumb") or "")
+    best = urljoin(BASE, t.get("thumb_best") or "") if t.get("thumb_best") else ""
+    if best and best != thumb:
+        return best                      # page already offers a bigger one
     if not VERIFY_FULL_THUMB or not thumb:
         return thumb
     if thumb in _thumb_cache:
         return _thumb_cache[thumb]
-    result = thumb                                      # fallback
+    result = thumb                       # fallback = the URL we saw
     for c in thumb_candidates(thumb):
         if c == thumb:
             continue
@@ -61,12 +153,274 @@ async def full_thumb(ctx_request, t):
     _thumb_cache[thumb] = result
     return result
 
-# --- inside run(), in the `for t in todo:` loop, replace the videos.loc line ---
+
+async def block_heavy(route):
+    if route.request.resource_type in ("image", "media", "font"):
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+async def new_page(p):
+    b = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+    ctx = await b.new_context(user_agent=UA, viewport={"width": 1366, "height": 900}, locale="en-US")
+    page = await ctx.new_page()
+    if BLOCK_HEAVY:
+        await page.route("**/*", block_heavy)
+    return b, page
+
+
+async def debug_dump(page, tag):
+    tag = re.sub(r"\W+", "_", tag)[:40]
+    try:
+        await page.screenshot(path=f"debug_{tag}.png", full_page=True)
+        with open(f"debug_{tag}.html", "w", encoding="utf-8") as f:
+            f.write(await page.content())
+        print(f"  saved debug_{tag}.png / .html  (title: {await page.title()!r})")
+    except Exception as e:
+        print("  could not save debug:", e)
+
+
+async def safe_goto(page, url, selector, tries=3):
+    for attempt in range(1, tries + 1):
+        try:
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            status = resp.status if resp else None
+            if status in (403, 429, 503):
+                print(f"  blocked by site (HTTP {status}) at {url}")
+                await debug_dump(page, url.rsplit("/", 1)[-1] or "page")
+                return False
+            await page.wait_for_selector(selector, timeout=45000)
+            return True
+        except PWTimeout:
+            print(f"  attempt {attempt}/{tries} timed out: {url}")
+            await page.wait_for_timeout(3000 * attempt)
+        except Exception as e:
+            print(f"  attempt {attempt}/{tries} error: {type(e).__name__}: {str(e)[:120]}")
+            await page.wait_for_timeout(3000 * attempt)
+    await debug_dump(page, url.rsplit("/", 1)[-1] or "page")
+    return False
+
+
+async def collect_items(page, selector, js, key, enough, label=""):
+    """Scroll and collect items into a dict WHILE scrolling.
+    Keeps going while new items appear; stops after MAX_STALE scrolls in a row
+    with nothing new, or as soon as `enough` unique items are collected."""
+    found = {}
+
+    async def grab():
+        for it in await page.eval_on_selector_all(selector, js):
+            k = it.get(key)
+            if k and k not in found:
+                found[k] = it
+
+    await grab()
+    stale = 0
+    for _ in range(300):                                   # hard safety cap
+        if len(found) >= enough or stale >= MAX_STALE:
+            break
+        before = len(found)
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.mouse.wheel(0, 3000)
+        for _ in range(SCROLL_WAIT_MS // 500):             # wait for lazy-load
+            await page.wait_for_timeout(500)
+            await grab()
+            if len(found) > before:
+                break
+        stale = 0 if len(found) > before else stale + 1
+        print(f"  {label} scroll -> {len(found)} found (stale {stale}/{MAX_STALE})")
+    return list(found.values())
+
+
+# ================= STEP 1: creator paths =================
+async def paths_from_live():
+    async with async_playwright() as p:
+        b, page = await new_page(p)
+        paths = []
+        if await safe_goto(page, LIST_URL, ".gifList .tileItem a.clickArea"):
+            items = await collect_items(
+                page, ".gifList .tileItem",
+                "els => els.map(e => ({href: e.querySelector('a.clickArea')?.getAttribute('href')}))",
+                key="href", enough=TARGET_CREATORS + 10, label="creators")
+            paths = [i["href"] for i in items if i["href"].startswith("/users/")]
+        await b.close()
+    return paths
+
+
+def paths_from_html(file):
+    from bs4 import BeautifulSoup
+    if not os.path.exists(file):
+        print(f"  {file} not found")
+        return []
+    with open(file, encoding="utf-8") as f:
+        soup = BeautifulSoup(f.read(), "lxml")
+    out = []
+    for a in soup.select(".gifList .tileItem a.clickArea"):
+        h = a.get("href")
+        if h and h.startswith("/users/") and h not in out:
+            out.append(h)
+    return out
+
+
+def paths_from_seed():
+    return [f"/users/{u.strip().strip('/')}" for u in SEED if u.strip()]
+
+
+async def get_creator_paths():
+    need = TARGET_CREATORS - len(creators)
+    if need <= 0:
+        print("creator target already met")
+        return
+    if MODE == "discover":
+        paths = await paths_from_live()
+        if len(paths) < need:
+            print("live discovery found too few -> adding saved HTML, then SEED")
+            paths += paths_from_html(LIST_HTML) + paths_from_seed()
+    elif MODE == "html":
+        paths = paths_from_html(LIST_HTML)
+    else:
+        paths = paths_from_seed()
+    add_creator_paths(paths)
+
+
+# ================= STEP 2: creator profile + video tiles =================
+async def read_profile(page):
+    try:
+        btn = await page.query_selector(SEL["bio_more"])
+        if btn:
+            await btn.click(timeout=2000)
+    except Exception:
+        pass
+    profile = await page.evaluate("""(S) => {
+        const q = s => document.querySelector(s);
+        const stats = {};
+        document.querySelectorAll(S.stats).forEach(sp => {
+            const num = sp.querySelector('strong')?.textContent.trim() || '';
+            stats[sp.textContent.replace(num, '').trim().toLowerCase()] = num;
+        });
+        const name = q(S.display_name);
+        return {
+            display_name: name ? [...name.childNodes].filter(n => n.nodeType === 3)
+                                 .map(n => n.textContent).join('').trim() : '',
+            verified: q('.creatorInfo .VerifiedIcon') ? 'yes' : 'no',
+            avatar_url: q(S.avatar)?.getAttribute('src') || '',
+            bio: q(S.bio)?.textContent.trim() || '',
+            post_count: stats['posts'] || '',
+            followers: stats['followers'] || '',
+            views: stats['views'] || '',
+            links: [...document.querySelectorAll(S.social)]
+                .map(a => a.querySelector('.link')?.textContent.trim())
+                .filter(Boolean).join(' | ')
+        };
+    }""", SEL)
+    for k in ("post_count", "followers", "views"):
+        profile[k] = stat_num(profile[k])
+    return profile
+
+
+async def scrape_creator(page, path, need):
+    """one attempt: load profile, scroll-collect up to `need` new video tiles"""
+    if not await safe_goto(page, urljoin(BASE, path), SEL["tile"]):
+        return None
+    profile = await read_profile(page)
+    tile_sel = ".ProfileGifList .tileItem" if await page.locator(".ProfileGifList .tileItem").count() else SEL["tile"]
+    tiles = await collect_items(page, tile_sel, TILE_JS, key="id",
+                                enough=need, label=path.rsplit("/", 1)[-1])
+    return profile, tiles
+
+
+# ================= STEP 3: /watch/ page (optional) =================
+async def watch_details(page, url):
+    await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    await page.wait_for_timeout(1500)
+    return await page.evaluate("""() => ({
+        title: document.querySelector('meta[property="og:title"]')?.content || document.title || '',
+        desc: document.querySelector('meta[property="og:description"]')?.content
+              || document.querySelector('meta[name="description"]')?.content || '',
+        time: document.querySelector('time')?.getAttribute('datetime') || ''
+    })""")
+
+
+# ================= RUN =================
+async def run():
+    global creators, videos
+    if RESET_STATUS:
+        creators["status"] = "pending"
+        save()
+
+    await get_creator_paths()
+    pending = creators[creators.status != "done"]["creator_path"].tolist()
+    print("creators to process:", len(pending))
+
+    async with async_playwright() as p:
+        b, page = await new_page(p)
+        for path in pending:
+            print("->", path)
+            i = creators.index[creators.creator_path == path][0]
+            collected, profile = {}, None
+
+            for attempt in range(1, ATTEMPTS + 1):
+                have = int((videos["creator_path"] == path).sum())
+                if have + len(collected) >= MAX_VIDEOS and profile:
+                    break
+                result = await scrape_creator(page, path, need=MAX_VIDEOS + 10)
+                if result is None:
+                    print(f"  attempt {attempt}/{ATTEMPTS}: page did not load")
+                    continue
+                profile, tiles = result
+                known = set(videos["video_id"])
+                for t in tiles:
+                    if t["id"] and t["id"] not in known:
+                        collected.setdefault(t["id"], t)
+
+                expected = MAX_VIDEOS
+                if profile["post_count"].isdigit():
+                    expected = min(MAX_VIDEOS, int(profile["post_count"]))
+                if have + len(collected) >= expected:
+                    break
+                print(f"  attempt {attempt}/{ATTEMPTS}: {have + len(collected)}/{expected} -> retrying")
+
+            if not profile:
+                print("  skipped (never loaded)")
+                continue
+            for k, v in profile.items():
+                creators.at[i, k] = v
+
+            have = int((videos["creator_path"] == path).sum())
+            todo = list(collected.values())[:max(0, MAX_VIDEOS - have)]
+            for t in todo:
+                watch_url = urljoin(BASE, t["href"] or f"/watch/{t['id']}")
+                label = t.get("label") or ""
+                m = re.search(r"uploaded by .+? on (.+)$", label)
+                uploaded = m.group(1) if m else ""
+                title = re.sub(r"\s*uploaded by .*$", "", label).replace(t["id"], "").strip()
+                desc = ""
+                if FETCH_WATCH_PAGE:
+                    try:
+                        d = await watch_details(page, watch_url)
+                        title, desc = d["title"] or title, d["desc"]
+                        uploaded = d["time"] or uploaded
+                    except Exception as e:
+                        print("  watch page skipped:", t["id"], str(e)[:80])
+                    await page.wait_for_timeout(1200)
+
+                thumb = urljoin(BASE, t.get("thumb") or "")
                 full = await full_thumb(page.context.request, t)
                 videos.loc[len(videos)] = [path, t["id"], title, desc,
                                            tags_from(f"{title} {desc}"),
-                                           watch_url, t["thumb"], full, uploaded]
+                                           watch_url, thumb, full, uploaded]
 
-# --- last line of file ---
+            total = have + len(todo)
+            expected = min(MAX_VIDEOS, int(profile["post_count"])) if profile["post_count"].isdigit() else MAX_VIDEOS
+            creators.at[i, "status"] = "done" if total >= expected else "partial"
+            save()
+            print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
+        await b.close()
+
+    print("\nfinished. creators:", len(creators), "| videos:", len(videos))
+    if len(videos):
+        print(videos.groupby("creator_path").size())
+
+
 if __name__ == "__main__":
     asyncio.run(run())
