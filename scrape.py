@@ -21,6 +21,7 @@ SCROLL_WAIT_MS = 6000      # how long to wait for new tiles after each scroll
 ATTEMPTS = 3               # reload-and-retry per creator if below target
 FETCH_WATCH_PAGE = os.getenv("FETCH_WATCH_PAGE", "0") == "1"   # open each /watch/ page (slow)
 BLOCK_HEAVY = True
+BLOCK_IMAGES = os.getenv("BLOCK_IMAGES", "0") == "1"   # keep 0: lazy-loaded thumbs need images to load
 RESET_STATUS = os.getenv("RESET_STATUS", "0") == "1"     # revisit creators already marked done
 VERIFY_FULL_THUMB = os.getenv("VERIFY_FULL_THUMB", "1") == "1"
 XLSX = "foodies_data.xlsx"
@@ -43,17 +44,25 @@ SEL = {
 }
 
 TILE_JS = """els => els.map(e => {
-    const img = e.querySelector('img.thumbnail');
-    const srcset = img?.getAttribute('srcset') || '';
-    // last srcset entry is normally the largest
-    const best = srcset
-        ? srcset.split(',').map(s => s.trim().split(/\\s+/)[0]).filter(Boolean).pop()
-        : '';
+    const ok = u => u && !u.startsWith('data:') && !/placeholder|blank|spacer|pixel/i.test(u);
+    const parts = s => (s || '').split(',').map(x => x.trim().split(/\\s+/)[0]).filter(Boolean);
+    const img = e.querySelector('img.thumbnail') || e.querySelector('img');
+    const srcset = img?.getAttribute('srcset') || img?.getAttribute('data-srcset')
+                   || e.querySelector('picture source')?.getAttribute('srcset') || '';
+    const sp = parts(srcset);
+    let thumb = [img?.getAttribute('src'), img?.getAttribute('data-src'),
+                 img?.currentSrc, sp[0]].find(ok) || '';
+    if (!thumb) {                                   // background-image fallback
+        const bg = e.querySelector('[style*="background-image"]')?.style.backgroundImage || '';
+        const m = bg.match(/url\\(["']?(.*?)["']?\\)/);
+        if (m && ok(m[1])) thumb = m[1];
+    }
+    const best = sp.length ? sp[sp.length - 1] : '';
     return {
         id: e.getAttribute('data-feed-item-id'),
         href: e.querySelector('a.clickArea')?.getAttribute('href'),
-        thumb: img?.getAttribute('src'),
-        thumb_best: best || img?.getAttribute('data-src') || '',
+        thumb: thumb,
+        thumb_best: ok(best) ? best : '',
         label: e.querySelector('a.clickArea')?.getAttribute('aria-label')
     };
 })"""
@@ -116,6 +125,10 @@ def add_creator_paths(paths):
     print(f"added {added} new creators; total {len(creators)} (target {TARGET_CREATORS})")
 
 
+def absu(u):
+    return urljoin(BASE, u) if u else ""
+
+
 def thumb_candidates(url):
     """Likely full-size variants of a '-mobile' thumbnail, best first."""
     if not url:
@@ -131,8 +144,8 @@ _thumb_cache = {}
 
 async def full_thumb(ctx_request, t):
     """Return the best (largest) thumbnail URL we can confirm for a tile."""
-    thumb = urljoin(BASE, t.get("thumb") or "")
-    best = urljoin(BASE, t.get("thumb_best") or "") if t.get("thumb_best") else ""
+    thumb = absu(t.get("thumb"))
+    best = absu(t.get("thumb_best"))
     if best and best != thumb:
         return best                      # page already offers a bigger one
     if not VERIFY_FULL_THUMB or not thumb:
@@ -155,7 +168,8 @@ async def full_thumb(ctx_request, t):
 
 
 async def block_heavy(route):
-    if route.request.resource_type in ("image", "media", "font"):
+    rt = route.request.resource_type
+    if rt in ("media", "font") or (BLOCK_IMAGES and rt == "image"):
         await route.abort()
     else:
         await route.continue_()
@@ -211,8 +225,15 @@ async def collect_items(page, selector, js, key, enough, label=""):
     async def grab():
         for it in await page.eval_on_selector_all(selector, js):
             k = it.get(key)
-            if k and k not in found:
+            if not k:
+                continue
+            old = found.get(k)
+            if old is None:
                 found[k] = it
+            else:                       # fill fields that were empty the first time (lazy-load)
+                for f, v in it.items():
+                    if v and not old.get(f):
+                        old[f] = v
 
     await grab()
     stale = 0
@@ -220,8 +241,11 @@ async def collect_items(page, selector, js, key, enough, label=""):
         if len(found) >= enough or stale >= MAX_STALE:
             break
         before = len(found)
+        for _ in range(4):
+            await page.mouse.wheel(0, 900)
+            await page.wait_for_timeout(250)
+            await grab()
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.mouse.wheel(0, 3000)
         for _ in range(SCROLL_WAIT_MS // 500):             # wait for lazy-load
             await page.wait_for_timeout(500)
             await grab()
@@ -349,7 +373,11 @@ async def run():
         save()
 
     await get_creator_paths()
-    pending = creators[creators.status != "done"]["creator_path"].tolist()
+    def bad_thumb_mask():
+        return videos["thumbnail_url"].isin(["", BASE, LIST_URL])
+
+    need_fix = set(videos.loc[bad_thumb_mask(), "creator_path"])
+    pending = creators[(creators.status != "done") | creators.creator_path.isin(need_fix)]["creator_path"].tolist()
     print("creators to process:", len(pending))
 
     async with async_playwright() as p:
@@ -357,7 +385,7 @@ async def run():
         for path in pending:
             print("->", path)
             i = creators.index[creators.creator_path == path][0]
-            collected, profile = {}, None
+            collected, profile, all_tiles = {}, None, {}
 
             for attempt in range(1, ATTEMPTS + 1):
                 have = int((videos["creator_path"] == path).sum())
@@ -368,6 +396,9 @@ async def run():
                     print(f"  attempt {attempt}/{ATTEMPTS}: page did not load")
                     continue
                 profile, tiles = result
+                for t in tiles:
+                    if t["id"]:
+                        all_tiles[t["id"]] = t
                 known = set(videos["video_id"])
                 for t in tiles:
                     if t["id"] and t["id"] not in known:
@@ -385,6 +416,14 @@ async def run():
                 continue
             for k, v in profile.items():
                 creators.at[i, k] = v
+
+            # backfill thumbnails that were saved empty / as the site URL on earlier runs
+            mask = (videos["creator_path"] == path) & bad_thumb_mask()
+            for idx in videos.index[mask]:
+                t = all_tiles.get(videos.at[idx, "video_id"])
+                if t and t.get("thumb"):
+                    videos.at[idx, "thumbnail_url"] = absu(t["thumb"])
+                    videos.at[idx, "thumbnail_full_url"] = await full_thumb(page.context.request, t)
 
             have = int((videos["creator_path"] == path).sum())
             todo = list(collected.values())[:max(0, MAX_VIDEOS - have)]
@@ -404,7 +443,7 @@ async def run():
                         print("  watch page skipped:", t["id"], str(e)[:80])
                     await page.wait_for_timeout(1200)
 
-                thumb = urljoin(BASE, t.get("thumb") or "")
+                thumb = absu(t.get("thumb"))
                 full = await full_thumb(page.context.request, t)
                 videos.loc[len(videos)] = [path, t["id"], title, desc,
                                            tags_from(f"{title} {desc}"),
