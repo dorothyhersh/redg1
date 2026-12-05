@@ -44,7 +44,7 @@ SEL = {
 }
 
 TILE_JS = """els => els.map(e => {
-    const ok = u => u && !u.startsWith('data:') && !/placeholder|blank|spacer|pixel/i.test(u);
+    const ok = u => u && !u.startsWith('data:') && !u.includes('/static/') && !/placeholder|blank|spacer|pixel/i.test(u);
     const parts = s => (s || '').split(',').map(x => x.trim().split(/\\s+/)[0]).filter(Boolean);
     const img = e.querySelector('img.thumbnail') || e.querySelector('img');
     const srcset = img?.getAttribute('srcset') || img?.getAttribute('data-srcset')
@@ -126,7 +126,13 @@ def add_creator_paths(paths):
 
 
 def absu(u):
-    return urljoin(BASE, u) if u else ""
+    if not u or "/static/" in u or u.startswith("data:"):
+        return ""
+    return urljoin(BASE, u)
+
+
+def is_bad_url(u):
+    return (not u) or u in (BASE, LIST_URL) or "/static/" in u or u.startswith("data:")
 
 
 def thumb_candidates(url):
@@ -342,6 +348,30 @@ async def read_profile(page):
     return profile
 
 
+async def hydrate_thumbs(page, tiles):
+    """Scroll each tile that still has no real thumbnail into view and re-read it."""
+    missing = [t for t in tiles if not t.get("thumb") and t.get("id")]
+    if missing:
+        print(f"  hydrating {len(missing)} tiles without thumbnails")
+    for t in missing:
+        sel = f'[data-feed-item-id="{t["id"]}"]'
+        try:
+            loc = page.locator(sel).first
+            await loc.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            continue                      # tile no longer in the DOM (virtualised list)
+        for _ in range(10):               # up to ~3s for the lazy image to swap in
+            await page.wait_for_timeout(300)
+            try:
+                res = await page.eval_on_selector_all(sel, TILE_JS)
+            except Exception:
+                break
+            if res and res[0].get("thumb"):
+                t["thumb"] = res[0]["thumb"]
+                t["thumb_best"] = res[0].get("thumb_best") or t.get("thumb_best", "")
+                break
+
+
 async def scrape_creator(page, path, need):
     """one attempt: load profile, scroll-collect up to `need` new video tiles"""
     if not await safe_goto(page, urljoin(BASE, path), SEL["tile"]):
@@ -350,6 +380,7 @@ async def scrape_creator(page, path, need):
     tile_sel = ".ProfileGifList .tileItem" if await page.locator(".ProfileGifList .tileItem").count() else SEL["tile"]
     tiles = await collect_items(page, tile_sel, TILE_JS, key="id",
                                 enough=need, label=path.rsplit("/", 1)[-1])
+    await hydrate_thumbs(page, tiles)
     return profile, tiles
 
 
@@ -374,7 +405,7 @@ async def run():
 
     await get_creator_paths()
     def bad_thumb_mask():
-        return videos["thumbnail_url"].isin(["", BASE, LIST_URL])
+        return videos["thumbnail_url"].map(is_bad_url) | videos["thumbnail_full_url"].map(is_bad_url)
 
     need_fix = set(videos.loc[bad_thumb_mask(), "creator_path"])
     pending = creators[(creators.status != "done") | creators.creator_path.isin(need_fix)]["creator_path"].tolist()
