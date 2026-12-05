@@ -14,9 +14,11 @@ MODE = os.getenv("MODE", "discover")                  # "discover" | "seed" | "h
 SEED = [s for s in os.getenv("SEED", "kyliedesire1,petrabanx").split(",") if s.strip()]
 LIST_HTML = os.getenv("LIST_HTML", "creators.html")
 
-TARGET_CREATORS = int(os.getenv("TARGET_CREATORS", 5))   # total creators in the workbook
-MAX_VIDEOS = int(os.getenv("MAX_VIDEOS", 30))            # videos wanted per creator
-MAX_STALE = 3              # stop after this many scrolls in a row with nothing new
+TARGET_CREATORS = int(os.getenv("TARGET_CREATORS") or 5)   # total creators in the workbook
+MAX_VIDEOS = int(os.getenv("MAX_VIDEOS") or 30)            # videos per creator: 1, 30, ... ; 0 = ALL videos
+ALL_VIDEOS = MAX_VIDEOS <= 0
+MAX_STALE = 6 if ALL_VIDEOS else 3   # stop after this many scrolls in a row with nothing new
+MAX_SCROLLS = 3000 if ALL_VIDEOS else 300
 SCROLL_WAIT_MS = 6000      # how long to wait for new tiles after each scroll
 ATTEMPTS = 3               # reload-and-retry per creator if below target
 FETCH_WATCH_PAGE = os.getenv("FETCH_WATCH_PAGE", "0") == "1"   # open each /watch/ page (slow)
@@ -31,7 +33,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 CREATOR_COLS = ["creator_path", "username", "display_name", "verified", "bio",
                 "avatar_url", "post_count", "followers", "views", "links", "status"]
 VIDEO_COLS = ["creator_path", "video_id", "title", "description", "hashtags",
-              "watch_url", "thumbnail_url", "thumbnail_full_url", "uploaded_at"]
+              "watch_url", "thumbnail_full_url", "uploaded_at"]
 
 SEL = {
     "display_name": ".creatorInfo .userName",
@@ -131,42 +133,56 @@ def absu(u):
     return urljoin(BASE, u)
 
 
+MOBILE_RE = re.compile(r"-(mobile|small|thumb)\.\w+(\?.*)?$", re.I)
+
+
 def is_bad_url(u):
-    return (not u) or u in (BASE, LIST_URL) or "/static/" in u or u.startswith("data:")
+    """empty, site URL, placeholder, or still the small '-mobile' size"""
+    return ((not u) or u in (BASE, LIST_URL) or "/static/" in u
+            or u.startswith("data:") or bool(MOBILE_RE.search(u)))
 
 
-def thumb_candidates(url):
-    """Likely full-size variants of a '-mobile' thumbnail, best first."""
-    if not url:
-        return []
-    base, ext = os.path.splitext(url)
-    root = re.sub(r"-(mobile|small|thumb)$", "", base)
-    return [f"{root}{ext}", f"{root}-large{ext}", f"{root}-poster{ext}",
-            f"{root}-1280x720{ext}"]
+def post_total(profile_or_row):
+    v = str(profile_or_row.get("post_count", "") if hasattr(profile_or_row, "get") else "")
+    return int(v) if v.isdigit() else None
+
+
+def target_for(pc):
+    """How many videos we want for a creator with `pc` posts (None = unknown)."""
+    if ALL_VIDEOS:
+        return pc                       # None -> unknown, scroll until nothing new
+    return min(MAX_VIDEOS, pc) if pc is not None else MAX_VIDEOS
+
+
+def poster_url(thumb):
+    """RedGifs' biggest still image is the '-poster.jpg' next to the '-mobile.jpg' thumb."""
+    base = re.sub(r"\?.*$", "", thumb)
+    root = re.sub(r"-(mobile|small|thumb)\.\w+$", "", base)
+    return f"{root}-poster.jpg"
 
 
 _thumb_cache = {}
 
 
 async def full_thumb(ctx_request, t):
-    """Return the best (largest) thumbnail URL we can confirm for a tile."""
+    """Return the full-size (poster) image URL for a tile, never the mobile one."""
     thumb = absu(t.get("thumb"))
     best = absu(t.get("thumb_best"))
-    if best and best != thumb:
+    if best and not MOBILE_RE.search(best):
         return best                      # page already offers a bigger one
-    if not VERIFY_FULL_THUMB or not thumb:
-        return thumb
+    if not thumb:
+        return ""
+    if not MOBILE_RE.search(thumb):
+        return thumb                     # already full size
     if thumb in _thumb_cache:
         return _thumb_cache[thumb]
-    result = thumb                       # fallback = the URL we saw
-    for c in thumb_candidates(thumb):
-        if c == thumb:
-            continue
+    poster = poster_url(thumb)
+    result = poster                      # pattern is known; used even if the HEAD check is blocked
+    if VERIFY_FULL_THUMB:
         try:
-            r = await ctx_request.head(c, timeout=8000)
-            if r.ok:
-                result = c
-                break
+            r = await ctx_request.head(poster, timeout=8000)
+            if r.status == 404:          # poster really missing -> keep the original image
+                result = thumb
         except Exception:
             pass
     _thumb_cache[thumb] = result
@@ -243,7 +259,7 @@ async def collect_items(page, selector, js, key, enough, label=""):
 
     await grab()
     stale = 0
-    for _ in range(300):                                   # hard safety cap
+    for _ in range(MAX_SCROLLS):                           # hard safety cap
         if len(found) >= enough or stale >= MAX_STALE:
             break
         before = len(found)
@@ -377,6 +393,9 @@ async def scrape_creator(page, path, need):
     if not await safe_goto(page, urljoin(BASE, path), SEL["tile"]):
         return None
     profile = await read_profile(page)
+    if ALL_VIDEOS:
+        pc = post_total(profile)
+        need = pc + 5 if pc is not None else 10**9
     tile_sel = ".ProfileGifList .tileItem" if await page.locator(".ProfileGifList .tileItem").count() else SEL["tile"]
     tiles = await collect_items(page, tile_sel, TILE_JS, key="id",
                                 enough=need, label=path.rsplit("/", 1)[-1])
@@ -405,10 +424,18 @@ async def run():
 
     await get_creator_paths()
     def bad_thumb_mask():
-        return videos["thumbnail_url"].map(is_bad_url) | videos["thumbnail_full_url"].map(is_bad_url)
+        return videos["thumbnail_full_url"].map(is_bad_url)
 
     need_fix = set(videos.loc[bad_thumb_mask(), "creator_path"])
-    pending = creators[(creators.status != "done") | creators.creator_path.isin(need_fix)]["creator_path"].tolist()
+    def needs_more(path):
+        row = creators.loc[creators.creator_path == path].iloc[0]
+        have = int((videos["creator_path"] == path).sum())
+        tgt = target_for(post_total(row))
+        return tgt is not None and have < tgt
+
+    pending = [p for p in creators["creator_path"]
+               if creators.loc[creators.creator_path == p, "status"].iloc[0] != "done"
+               or p in need_fix or needs_more(p)]
     if MODE == "seed":                      # seed mode = only the creators you listed
         wanted = set(paths_from_seed())
         pending = [p for p in pending if p in wanted]
@@ -423,9 +450,11 @@ async def run():
 
             for attempt in range(1, ATTEMPTS + 1):
                 have = int((videos["creator_path"] == path).sum())
-                if have + len(collected) >= MAX_VIDEOS and profile:
-                    break
-                result = await scrape_creator(page, path, need=MAX_VIDEOS + 10)
+                if profile:
+                    tgt = target_for(post_total(profile))
+                    if tgt is not None and have + len(collected) >= tgt:
+                        break
+                result = await scrape_creator(page, path, need=10**9 if ALL_VIDEOS else MAX_VIDEOS + 10)
                 if result is None:
                     print(f"  attempt {attempt}/{ATTEMPTS}: page did not load")
                     continue
@@ -438,11 +467,9 @@ async def run():
                     if t["id"] and t["id"] not in known:
                         collected.setdefault(t["id"], t)
 
-                expected = MAX_VIDEOS
-                if profile["post_count"].isdigit():
-                    expected = min(MAX_VIDEOS, int(profile["post_count"]))
-                if have + len(collected) >= expected:
-                    break
+                expected = target_for(post_total(profile))
+                if expected is None or have + len(collected) >= expected:
+                    break                      # unknown total (all-mode): one full scroll is all we can do
                 print(f"  attempt {attempt}/{ATTEMPTS}: {have + len(collected)}/{expected} -> retrying")
 
             if not profile:
@@ -456,11 +483,12 @@ async def run():
             for idx in videos.index[mask]:
                 t = all_tiles.get(videos.at[idx, "video_id"])
                 if t and t.get("thumb"):
-                    videos.at[idx, "thumbnail_url"] = absu(t["thumb"])
                     videos.at[idx, "thumbnail_full_url"] = await full_thumb(page.context.request, t)
 
             have = int((videos["creator_path"] == path).sum())
-            todo = list(collected.values())[:max(0, MAX_VIDEOS - have)]
+            todo = list(collected.values())
+            if not ALL_VIDEOS:
+                todo = todo[:max(0, MAX_VIDEOS - have)]
             for t in todo:
                 watch_url = urljoin(BASE, t["href"] or f"/watch/{t['id']}")
                 label = t.get("label") or ""
@@ -477,15 +505,14 @@ async def run():
                         print("  watch page skipped:", t["id"], str(e)[:80])
                     await page.wait_for_timeout(1200)
 
-                thumb = absu(t.get("thumb"))
                 full = await full_thumb(page.context.request, t)
                 videos.loc[len(videos)] = [path, t["id"], title, desc,
                                            tags_from(f"{title} {desc}"),
-                                           watch_url, thumb, full, uploaded]
+                                           watch_url, full, uploaded]
 
             total = have + len(todo)
-            expected = min(MAX_VIDEOS, int(profile["post_count"])) if profile["post_count"].isdigit() else MAX_VIDEOS
-            creators.at[i, "status"] = "done" if total >= expected else "partial"
+            expected = target_for(post_total(profile))
+            creators.at[i, "status"] = "done" if (expected is None or total >= expected) else "partial"
             save()
             print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
         await b.close()
