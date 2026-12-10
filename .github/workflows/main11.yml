@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       query:
-        description: Site to search and share
-        default: foodiesposts.com
+        description: Full URL of the page to search and share
+        default: https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/
 
 jobs:
   share:
@@ -32,14 +32,28 @@ jobs:
           import xml.etree.ElementTree as ET
           import uiautomator2 as u2
 
+          import urllib.parse
+
           PKG = "com.google.android.googlequicksearchbox"
-          raw = os.environ.get("QUERY", "").strip().strip("\"'").lower()
-          raw = re.sub(r"^https?://", "", raw)
-          QUERY = re.sub(r"^www\.", "", raw).split("/")[0] or "foodiesposts.com"
-          print("Searching for:", repr(QUERY))
-          if not re.fullmatch(r"[a-z0-9.-]+", QUERY):
-              sys.exit(f"Query must be a domain name, got {QUERY!r}")
-          NAME = QUERY.split(".")[0]
+          raw = os.environ.get("QUERY", "").strip().strip("\"'")
+          if not re.match(r"^https?://", raw):
+              raw = "https://" + raw
+          parsed = urllib.parse.urlsplit(raw)
+          DOMAIN = re.sub(r"^www\.", "", parsed.netloc.lower())
+          if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", DOMAIN):
+              sys.exit(f"Not a valid URL: {raw!r}")
+
+          # Build a real search query (title words), not the raw URL,
+          # so the Google app shows a results page instead of jumping
+          # straight to the link.
+          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:6]
+          if not path_words:
+              sys.exit("URL needs a descriptive path to search for, e.g. /best-selling-artists")
+          SEARCH_QUERY = f"site:{DOMAIN} " + " ".join(path_words)
+          MATCH = ".*".join(re.escape(w) for w in path_words[:4])
+          print("Searching for:", repr(SEARCH_QUERY))
+          print("Matching result on:", repr(MATCH))
+
           LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
           os.makedirs("out", exist_ok=True)
@@ -89,17 +103,17 @@ jobs:
 
           # 2. Search inside the Google app
           d.shell(["am", "start", "-a", "android.intent.action.WEB_SEARCH",
-                   "-p", PKG, "--es", "query", QUERY])
+                   "-p", PKG, "--es", "query", SEARCH_QUERY])
           time.sleep(12)
           dismiss_popups()
           snap("2-results")
           if find(r"unusual traffic|not a robot"):
               fail("Google showed a CAPTCHA to this runner. Stopping.")
 
-          # 3. Open the site's result (skip the search bar at the top)
+          # 3. Open the matching result (skip the search bar at the top)
           height = d.window_size()[1]
-          if not tap(re.escape(NAME), timeout=30, min_y=int(height * 0.18)):
-              fail("Site not found in the search results")
+          if not tap(MATCH, timeout=30, min_y=int(height * 0.18)):
+              fail(f"No result matched {MATCH!r} on the results page")
           time.sleep(12)
           dismiss_popups()
           snap("3-page")
@@ -130,7 +144,7 @@ jobs:
       - name: Run on emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          QUERY: ${{ inputs.query || 'foodiesposts.com' }}
+          QUERY: ${{ inputs.query || 'https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/' }}
         with:
           api-level: 35
           target: google_apis_playstore
