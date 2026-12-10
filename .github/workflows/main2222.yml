@@ -36,7 +36,7 @@ jobs:
       - name: Write automation script
         run: |
           cat > share.py <<'PY'
-          import os, re, sys, time
+          import os, re, shutil, subprocess, sys, time
           import xml.etree.ElementTree as ET
           import urllib.parse
           import uiautomator2 as u2
@@ -133,6 +133,34 @@ jobs:
                        "-p", PKG, "--es", "query", query])
               time.sleep(12)
               dismiss_popups(15)
+
+          ADB = shutil.which("adb") or "/usr/local/lib/android/sdk/platform-tools/adb"
+
+          def recover():
+              """The emulator sometimes drops to 'device offline'. Wait for it and reconnect."""
+              global d
+              subprocess.run([ADB, "reconnect", "offline"], timeout=30)
+              subprocess.run([ADB, "wait-for-device"], timeout=180)
+              end = time.time() + 120
+              while time.time() < end:
+                  out = subprocess.run([ADB, "shell", "getprop", "sys.boot_completed"],
+                                       capture_output=True, text=True).stdout.strip()
+                  if out == "1":
+                      break
+                  time.sleep(3)
+              time.sleep(5)
+              d = u2.connect()
+
+          _search_once = search_in_google_app
+
+          def search_in_google_app(query):
+              for _ in range(3):
+                  try:
+                      return _search_once(query)
+                  except Exception as e:
+                      print("Device problem:", type(e).__name__, str(e)[:120])
+                      recover()
+              return _search_once(query)
 
           def on_voice_screen():
               return d(resourceId=PKG + ":id/googleapp_voice_search_container").exists
@@ -242,7 +270,8 @@ jobs:
           target: google_apis_playstore
           arch: x86_64
           profile: pixel_6
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          ram-size: 4096M
+          emulator-options: -no-window -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: python share.py
 
