@@ -1,0 +1,163 @@
+name: Google App Share Link
+
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: Full URL of the page to open and share
+        default: https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/
+
+jobs:
+  share:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uiautomator2
+        run: pip install uiautomator2
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Write automation script
+        run: |
+          cat > share.py <<'PY'
+          import os, re, sys, time
+          import xml.etree.ElementTree as ET
+          import urllib.parse
+          import uiautomator2 as u2
+
+          PKG = "com.google.android.googlequicksearchbox"
+          raw = os.environ.get("QUERY", "").strip().strip("\"'")
+          if not re.match(r"^https?://", raw):
+              raw = "https://" + raw
+          parsed = urllib.parse.urlsplit(raw)
+          DOMAIN = re.sub(r"^www\.", "", parsed.netloc.lower())
+          if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", DOMAIN):
+              sys.exit(f"Not a valid URL: {raw!r}")
+
+          # Search the plain URL (no site: operator). The Google app
+          # opens the page directly, then we just share it.
+          SEARCH_QUERY = raw
+          print("Searching for:", repr(SEARCH_QUERY))
+
+          # Fallback only if the app shows a results page instead
+          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:4]
+          MATCH = ".*".join(re.escape(w) for w in path_words) if path_words else re.escape(DOMAIN)
+
+          LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
+
+          os.makedirs("out", exist_ok=True)
+          d = u2.connect()
+
+          def snap(name):
+              d.screenshot(f"out/{name}.png")
+              with open(f"out/{name}.xml", "w") as f:
+                  f.write(d.dump_hierarchy())
+
+          def find(pattern, min_y=0):
+              for n in ET.fromstring(d.dump_hierarchy().encode()).iter("node"):
+                  label = f"{n.get('text', '')} {n.get('content-desc', '')}".strip()
+                  if "EditText" in n.get("class", ""):
+                      continue
+                  if re.search(pattern, label, re.I):
+                      x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
+                      if y1 >= min_y and x2 > x1 and y2 > y1:
+                          return (x1 + x2) // 2, (y1 + y2) // 2
+              return None
+
+          def tap(pattern, timeout=20, min_y=0):
+              end = time.time() + timeout
+              while time.time() < end:
+                  pos = find(pattern, min_y)
+                  if pos:
+                      d.click(*pos)
+                      return True
+                  time.sleep(2)
+              return False
+
+          def dismiss_popups():
+              for _ in range(4):
+                  if not tap(r"^(no thanks|not now|skip|got it|use without an account|accept all|i agree|don.t allow)$", timeout=4):
+                      break
+                  time.sleep(2)
+
+          def fail(msg):
+              snap("failure")
+              sys.exit(msg)
+
+          def press_share(timeout=15):
+              if tap(r"^share( link| page)?$", timeout=timeout):
+                  return True
+              return tap(r"^(more options|more)$", timeout=5) and tap(r"^share", timeout=5)
+
+          # 1. Launch the Google app
+          d.app_start(PKG, stop=True)
+          time.sleep(10)
+          dismiss_popups()
+          snap("1-app")
+
+          # 2. Search the plain URL in the Google app
+          d.shell(["am", "start", "-a", "android.intent.action.WEB_SEARCH",
+                   "-p", PKG, "--es", "query", SEARCH_QUERY])
+          time.sleep(12)
+          dismiss_popups()
+          snap("2-opened")
+          if find(r"unusual traffic|not a robot"):
+              fail("Google showed a CAPTCHA to this runner. Stopping.")
+
+          # 3. Share the page (it should already be open)
+          if not press_share():
+              # Fallback: results page shown, open the matching result
+              height = d.window_size()[1]
+              if not tap(MATCH, timeout=20, min_y=int(height * 0.18)):
+                  fail("Page did not open and no result matched")
+              time.sleep(12)
+              dismiss_popups()
+              snap("3-page")
+              if not press_share():
+                  fail("Share button not found")
+          time.sleep(5)
+          snap("4-share-sheet")
+
+          # 4. Read the link from the share sheet, else copy it
+          m = LINK.search(d.dump_hierarchy())
+          if not m and tap(r"^copy( link| text| to clipboard)?$"):
+              time.sleep(2)
+              m = LINK.search(d.clipboard or "")
+          if not m:
+              fail("No share.google link. See the screenshots (app may be too old).")
+
+          link = m.group(0)
+          print("SHARE LINK:", link)
+          with open("out/link.txt", "w") as f:
+              f.write(link + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### Share link\n{link}\n")
+          PY
+
+      - name: Run on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          QUERY: ${{ inputs.query || 'https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/' }}
+        with:
+          api-level: 35
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: python share.py
+
+      - name: Upload link and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: share-result
+          path: out/
