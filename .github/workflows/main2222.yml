@@ -6,6 +6,10 @@ on:
       query:
         description: Full URL of the page to open and share
         default: https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/
+      allow_chrome:
+        description: Last-resort fallback - let the Google app hand the URL to Chrome
+        type: boolean
+        default: false
 
 jobs:
   share:
@@ -45,15 +49,14 @@ jobs:
 
           LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
-          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:6]
-          WORDS = (" ".join(path_words) + " " + DOMAIN).strip()
-          MATCH = ".*".join(re.escape(w) for w in path_words[:4]) or re.escape(DOMAIN)
 
           os.makedirs("out", exist_ok=True)
           d = u2.connect()
 
-          # Disable Chrome so links can only open inside the Google app
-          print(d.shell(["pm", "disable-user", "--user", "0", CHROME]))
+          ALLOW_CHROME = os.environ.get("ALLOW_CHROME", "false").lower() == "true"
+          if not ALLOW_CHROME:
+              # Disable Chrome so links can only open inside the Google app
+              print(d.shell(["pm", "disable-user", "--user", "0", CHROME]))
 
           def snap(name):
               d.screenshot(f"out/{name}.png")
@@ -134,46 +137,55 @@ jobs:
                   return True
               return tap(r"^(more options|more)$", timeout=5) and tap(r"^share", timeout=5)
 
-          def open_result():
-              top = int(d.window_size()[1] * 0.18)
-              if tap(MATCH, timeout=30, min_y=top):
-                  return True
-              return tap(re.escape(DOMAIN), timeout=10, min_y=top)
-
-          def page_is_open():
-              # The article viewer has a Share button; results/blank screens do not
-              return (not still_on_results()) and find(r"^(share( link| page)?|more options)$") is not None
-
-          # ---- Search in the Google app, tap the result, stay in the Google app ----
-          # A raw URL as the query makes the Google app try to hand off to a
-          # browser. With Chrome disabled it shows a blank screen, so the
-          # search uses the URL's own words + domain and taps the matching result.
-          print("Target URL:", raw)
-          opened = False
-          for attempt in (1, 2):
-              print(f"Attempt {attempt}, query:", WORDS)
-              search_in_google_app(WORDS)
-              snap(f"2-results-{attempt}")
+          def viewer_ready(allowed):
+              # A real page viewer has Share (or More options); blank screens,
+              # results pages and CAPTCHA pages do not
+              if current_pkg() not in allowed:
+                  return False
               if find(r"unusual traffic|not a robot"):
                   fail("Google showed a CAPTCHA to this runner. Stopping.")
-              if on_voice_screen():
-                  print("Voice search screen showed up, retrying")
-                  continue
-              if not still_on_results():
-                  print("Results page not visible (blank?), retrying")
-                  continue
-              if not open_result():
-                  print("No matching result to tap, retrying")
-                  continue
-              time.sleep(10)
-              dismiss_popups(20)
-              snap(f"3-page-{attempt}")
-              if current_pkg() == PKG and page_is_open():
+              if still_on_results():
+                  return False
+              return find(r"^(share( link| page)?|more options)$") is not None
+
+          def open_in_google_app(url):
+              """Send the URL straight to the Google app (no search box, no results page)."""
+              d.press("home")
+              time.sleep(1)
+              d.app_stop(PKG)
+              d.shell(["am", "start", "-a", "android.intent.action.VIEW",
+                       "-d", url, "-p", PKG])
+              time.sleep(15)
+              dismiss_popups(15)
+              # google.com/url may show a "Redirect Notice" page with the link on it
+              if find(r"redirect notice"):
+                  tap(r"^https?://", timeout=5)
+                  time.sleep(10)
+                  dismiss_popups(10)
+
+          # ---- Open the full URL directly (no organic Google search) ----
+          print("Target URL:", raw)
+          enc = urllib.parse.quote(raw, safe="")
+          strategies = [
+              ("VIEW intent to the Google app", lambda: open_in_google_app(raw), {PKG}),
+              ("google.com/url redirect in the Google app",
+               lambda: open_in_google_app("https://www.google.com/url?sa=t&url=" + enc), {PKG}),
+          ]
+          if ALLOW_CHROME:
+              strategies.append(("Google app hands the URL to Chrome",
+                                 lambda: search_in_google_app(raw), {PKG, CHROME}))
+
+          opened = False
+          for i, (label, run, allowed) in enumerate(strategies, 1):
+              print(f"Strategy {i}: {label}")
+              run()
+              snap(f"2-results-{i}")
+              if viewer_ready(allowed):
                   opened = True
                   break
-              print("Page not open in Google app, retrying")
+              print("Foreground:", current_pkg(), "- no page viewer, trying next strategy")
           if not opened:
-              fail("Could not open the page in the Google app (see 2-results and 3-page screenshots)")
+              fail("Could not open the URL directly (see the 2-results screenshots)")
 
           print("Foreground app:", current_pkg())
           snap("3-page")
@@ -206,6 +218,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           QUERY: ${{ inputs.query || 'https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/' }}
+          ALLOW_CHROME: ${{ inputs.allow_chrome && 'true' || 'false' }}
         with:
           api-level: 35
           target: google_apis_playstore
