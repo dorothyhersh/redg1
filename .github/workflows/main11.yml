@@ -1,36 +1,145 @@
-name: Shorten URL
+name: Google App Share Link
 
 on:
   workflow_dispatch:
     inputs:
-      long_url:
-        description: "Long URL to shorten (must start with http:// or https://)"
-        required: true
-        type: string
-
-permissions: {}
+      query:
+        description: Site to search and share
+        default: foodiesposts.com
 
 jobs:
-  shorten:
+  share:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Create short link with TinyURL
-        env:
-          LONG_URL: ${{ inputs.long_url }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uiautomator2
+        run: pip install uiautomator2
+
+      - name: Enable KVM
         run: |
-          if [[ ! "$LONG_URL" =~ ^https?://[^[:space:]]+$ ]]; then
-            echo "::error::Enter a full URL starting with http:// or https://"
-            exit 1
-          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
 
-          SHORT_URL=$(curl --fail --silent --show-error --max-time 30 --get \
-            --data-urlencode "url=$LONG_URL" \
-            https://tinyurl.com/api-create.php)
+      - name: Write automation script
+        run: |
+          cat > share.py <<'PY'
+          import os, re, sys, time
+          import xml.etree.ElementTree as ET
+          import uiautomator2 as u2
 
-          if [[ ! "$SHORT_URL" =~ ^https://tinyurl\.com/ ]]; then
-            echo "::error::TinyURL did not return a short link"
-            exit 1
-          fi
+          PKG = "com.google.android.googlequicksearchbox"
+          QUERY = os.environ["QUERY"].strip()
+          if not re.fullmatch(r"[A-Za-z0-9.-]+", QUERY):
+              sys.exit("Query must be a domain name, e.g. foodiesposts.com")
+          NAME = QUERY.split(".")[0]
+          LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
-          echo "Short URL: $SHORT_URL"
-          echo "**Short URL:** $SHORT_URL" >> "$GITHUB_STEP_SUMMARY"
+          os.makedirs("out", exist_ok=True)
+          d = u2.connect()
+
+          def snap(name):
+              d.screenshot(f"out/{name}.png")
+              with open(f"out/{name}.xml", "w") as f:
+                  f.write(d.dump_hierarchy())
+
+          def find(pattern, min_y=0):
+              for n in ET.fromstring(d.dump_hierarchy().encode()).iter("node"):
+                  label = f"{n.get('text', '')} {n.get('content-desc', '')}".strip()
+                  if "EditText" in n.get("class", ""):
+                      continue
+                  if re.search(pattern, label, re.I):
+                      x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
+                      if y1 >= min_y and x2 > x1 and y2 > y1:
+                          return (x1 + x2) // 2, (y1 + y2) // 2
+              return None
+
+          def tap(pattern, timeout=20, min_y=0):
+              end = time.time() + timeout
+              while time.time() < end:
+                  pos = find(pattern, min_y)
+                  if pos:
+                      d.click(*pos)
+                      return True
+                  time.sleep(2)
+              return False
+
+          def dismiss_popups():
+              for _ in range(4):
+                  if not tap(r"^(no thanks|not now|skip|got it|use without an account|accept all|i agree|don.t allow)$", timeout=4):
+                      break
+                  time.sleep(2)
+
+          def fail(msg):
+              snap("failure")
+              sys.exit(msg)
+
+          # 1. Launch the Google app (not Chrome)
+          d.app_start(PKG, stop=True)
+          time.sleep(10)
+          dismiss_popups()
+          snap("1-app")
+
+          # 2. Search inside the Google app
+          d.shell(["am", "start", "-a", "android.intent.action.WEB_SEARCH",
+                   "-p", PKG, "--es", "query", QUERY])
+          time.sleep(12)
+          dismiss_popups()
+          snap("2-results")
+          if find(r"unusual traffic|not a robot"):
+              fail("Google showed a CAPTCHA to this runner. Stopping.")
+
+          # 3. Open the site's result (skip the search bar at the top)
+          height = d.window_size()[1]
+          if not tap(re.escape(NAME), timeout=30, min_y=int(height * 0.18)):
+              fail("Site not found in the search results")
+          time.sleep(12)
+          dismiss_popups()
+          snap("3-page")
+
+          # 4. Share the page
+          if not tap(r"^share( link| page)?$"):
+              if not (tap(r"^(more options|more)$") and tap(r"^share")):
+                  fail("Share button not found")
+          time.sleep(5)
+          snap("4-share-sheet")
+
+          # 5. Read the link from the share sheet, else copy it
+          m = LINK.search(d.dump_hierarchy())
+          if not m and tap(r"^copy( link| text| to clipboard)?$"):
+              time.sleep(2)
+              m = LINK.search(d.clipboard or "")
+          if not m:
+              fail("No share.google link. See the screenshots (app may be too old).")
+
+          link = m.group(0)
+          print("SHARE LINK:", link)
+          with open("out/link.txt", "w") as f:
+              f.write(link + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### Share link\n{link}\n")
+          PY
+
+      - name: Run on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          QUERY: ${{ inputs.query }}
+        with:
+          api-level: 35
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: python share.py
+
+      - name: Upload link and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: share-result
+          path: out/
