@@ -1,4 +1,4 @@
-name: Google App Share Link (spoofed device)
+name: Google App Share Link
 
 on:
   workflow_dispatch:
@@ -6,40 +6,11 @@ on:
       query:
         description: Full URL of the page to open and share
         default: https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/
-      device:
-        description: "Device to spoof (the same one is used every run)"
-        type: choice
-        default: "Samsung Galaxy S24 Ultra"
-        options:
-          - "Infinix Smart 8 Plus"
-          - "Infinix Hot 40 Pro"
-          - "Infinix Note 30"
-          - "Samsung Galaxy S24 Ultra"
-          - "Samsung Galaxy S23"
-          - "Samsung Galaxy A54 5G"
-          - "Samsung Galaxy A15"
-          - "Samsung Galaxy M34 5G"
-          - "vivo V29"
-          - "vivo V27"
-          - "vivo Y36"
-          - "vivo Y27"
-          - "vivo X90 Pro"
-      api_level:
-        description: "Android API level (google_apis image, rootable so props can be changed)"
-        type: choice
-        default: "34"
-        options:
-          - "33"
-          - "34"
-          - "35"
 
 jobs:
   share:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      DEVICE_CHOICE: ${{ inputs.device || 'Samsung Galaxy S24 Ultra' }}
-      QUERY: ${{ inputs.query || 'https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -53,97 +24,6 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-
-      - name: Resolve device profile
-        run: |
-          case "$DEVICE_CHOICE" in
-            "Infinix Smart 8 Plus")     B=Infinix; M=INFINIX; MODEL="Infinix X6526";  DEV=Infinix-X6526;  W=720;  H=1612; DPI=320 ;;
-            "Infinix Hot 40 Pro")       B=Infinix; M=INFINIX; MODEL="Infinix X6837";  DEV=Infinix-X6837;  W=1080; H=2460; DPI=480 ;;
-            "Infinix Note 30")          B=Infinix; M=INFINIX; MODEL="Infinix X6833B"; DEV=Infinix-X6833B; W=1080; H=2460; DPI=480 ;;
-            "Samsung Galaxy S24 Ultra") B=samsung; M=samsung; MODEL=SM-S928B; DEV=e3q;  W=1080; H=2340; DPI=450 ;;
-            "Samsung Galaxy S23")       B=samsung; M=samsung; MODEL=SM-S911B; DEV=dm1q; W=1080; H=2340; DPI=450 ;;
-            "Samsung Galaxy A54 5G")    B=samsung; M=samsung; MODEL=SM-A546E; DEV=a54x; W=1080; H=2340; DPI=450 ;;
-            "Samsung Galaxy A15")       B=samsung; M=samsung; MODEL=SM-A155F; DEV=a15;  W=1080; H=2340; DPI=450 ;;
-            "Samsung Galaxy M34 5G")    B=samsung; M=samsung; MODEL=SM-M346B; DEV=m34x; W=1080; H=2340; DPI=450 ;;
-            "vivo V29")                 B=vivo; M=vivo; MODEL=V2250; DEV=PD2250; W=1260; H=2800; DPI=480 ;;
-            "vivo V27")                 B=vivo; M=vivo; MODEL=V2231; DEV=PD2231; W=1080; H=2400; DPI=440 ;;
-            "vivo Y36")                 B=vivo; M=vivo; MODEL=V2247; DEV=PD2247; W=1080; H=2388; DPI=440 ;;
-            "vivo Y27")                 B=vivo; M=vivo; MODEL=V2249; DEV=PD2249; W=1080; H=2388; DPI=440 ;;
-            "vivo X90 Pro")             B=vivo; M=vivo; MODEL=V2242; DEV=PD2242; W=1260; H=2800; DPI=480 ;;
-            *) echo "Unknown device: $DEVICE_CHOICE"; exit 1 ;;
-          esac
-          {
-            echo "SPOOF_BRAND=$B"
-            echo "SPOOF_MANUFACTURER=$M"
-            echo "SPOOF_MODEL=$MODEL"
-            echo "SPOOF_DEVICE=$DEV"
-            echo "SPOOF_W=$W"
-            echo "SPOOF_H=$H"
-            echo "SPOOF_DPI=$DPI"
-          } >> "$GITHUB_ENV"
-          echo "Spoofing: $DEVICE_CHOICE -> $B $MODEL ($DEV) ${W}x${H} @${DPI}dpi"
-
-      - name: Write spoof script
-        run: |
-          cat > spoof.sh <<'SH'
-          #!/usr/bin/env bash
-          set -u
-
-          wait_boot() {
-            adb wait-for-device
-            for i in $(seq 1 180); do
-              [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
-              sleep 3
-            done
-            sleep 15
-          }
-
-          # 1) root + disable verity so /system can be written
-          adb root; sleep 5; adb wait-for-device
-          adb disable-verity || true
-          adb reboot; wait_boot
-
-          # 2) remount and rewrite the device props in every build.prop
-          adb root; sleep 5; adb wait-for-device
-          adb remount || { echo "remount failed"; exit 1; }
-
-          for f in /system/build.prop /system_ext/etc/build.prop /vendor/build.prop \
-                   /product/etc/build.prop /odm/etc/build.prop /vendor/odm/etc/build.prop; do
-            adb shell "[ -f $f ]" || continue
-            adb shell "sed -i \
-              -e 's/^\(ro\.product\.\([a-z_]*\.\)\{0,1\}model\)=.*/\1=${SPOOF_MODEL}/' \
-              -e 's/^\(ro\.product\.\([a-z_]*\.\)\{0,1\}brand\)=.*/\1=${SPOOF_BRAND}/' \
-              -e 's/^\(ro\.product\.\([a-z_]*\.\)\{0,1\}manufacturer\)=.*/\1=${SPOOF_MANUFACTURER}/' \
-              -e 's/^\(ro\.product\.\([a-z_]*\.\)\{0,1\}device\)=.*/\1=${SPOOF_DEVICE}/' \
-              -e 's/^\(ro\.product\.\([a-z_]*\.\)\{0,1\}name\)=.*/\1=${SPOOF_DEVICE}/' \
-              $f"
-          done
-          # Set the top-level values explicitly too (these win over the derived ones)
-          adb shell "printf '%s\n' \
-            'ro.product.model=${SPOOF_MODEL}' \
-            'ro.product.brand=${SPOOF_BRAND}' \
-            'ro.product.manufacturer=${SPOOF_MANUFACTURER}' \
-            'ro.product.device=${SPOOF_DEVICE}' \
-            'ro.product.name=${SPOOF_DEVICE}' >> /system/build.prop"
-
-          adb reboot; wait_boot
-
-          # 3) screen size / density of the chosen phone
-          adb shell wm size "${SPOOF_W}x${SPOOF_H}"
-          adb shell wm density "${SPOOF_DPI}"
-
-          echo "== Device now reports =="
-          for p in ro.product.manufacturer ro.product.brand ro.product.model ro.product.device; do
-            echo "$p = $(adb shell getprop $p | tr -d '\r')"
-          done
-          adb shell wm size; adb shell wm density
-
-          if [ -z "$(adb shell pm path com.google.android.googlequicksearchbox | tr -d '\r')" ]; then
-            echo "Google app is not on this system image. Try another api_level."
-            exit 1
-          fi
-          SH
-          chmod +x spoof.sh
 
       - name: Write automation script
         run: |
@@ -163,16 +43,11 @@ jobs:
           if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", DOMAIN):
               sys.exit(f"Not a valid URL: {raw!r}")
 
-          # Search words taken from the URL; opening the result inside the
-          # Google app is what gives a share.google link.
-          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:6]
-          WORDS = (" ".join(path_words) + " " + DOMAIN).strip()
-          MATCH = ".*".join(re.escape(w) for w in path_words[:4]) or re.escape(DOMAIN)
+          MATCH = re.escape(DOMAIN)
           LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
           os.makedirs("out", exist_ok=True)
           d = u2.connect()
-          print("Device:", d.device_info.get("brand"), d.device_info.get("model"))
 
           def snap(name):
               d.screenshot(f"out/{name}.png")
@@ -203,6 +78,8 @@ jobs:
           POPUP = r"^(no thanks|not now|skip|got it|use without an account|accept all|i agree|don.t allow|dismiss)$"
 
           def dismiss_popups(wait=0):
+              """Keep clearing popups for `wait` seconds (they appear late,
+              e.g. Chrome's notification prompt after the page starts loading)."""
               end = time.time() + wait
               while True:
                   if d(resourceId=CHROME + ":id/negative_button").click_exists(timeout=0.5):
@@ -225,12 +102,15 @@ jobs:
               except Exception:
                   return ""
 
-          def search_in_google_app(query):
+          def back_to_google_app():
               d.press("home")
               time.sleep(1)
               d.app_start(PKG, stop=True)
               time.sleep(8)
               dismiss_popups(5)
+
+          def search_in_google_app(query):
+              back_to_google_app()
               d.shell(["am", "start", "-a", "android.intent.action.WEB_SEARCH",
                        "-p", PKG, "--es", "query", query])
               time.sleep(12)
@@ -239,77 +119,81 @@ jobs:
           def on_voice_screen():
               return d(resourceId=PKG + ":id/googleapp_voice_search_container").exists
 
+          def still_on_results():
+              # Search result pages show the All / Images / News tabs
+              return bool(find(r"^images$") and find(r"^news$"))
+
           def press_share(timeout=15):
               if tap(r"^share( link| page)?$", timeout=timeout):
                   return True
               return tap(r"^(more options|more)$", timeout=5) and tap(r"^share", timeout=5)
 
-          def open_result():
-              top = int(d.window_size()[1] * 0.18)
-              if tap(MATCH, timeout=30, min_y=top):
-                  return True
-              return tap(re.escape(DOMAIN), timeout=10, min_y=top)
-
-          # ---- Search in the Google app and open the result ----
-          print("Searching for:", repr(WORDS))
+          # ---- Search the FULL URL in the Google app ----
+          print("Searching full URL:", raw)
           opened = False
-          for attempt in (1, 2):
-              search_in_google_app(WORDS)
+          for attempt in (1, 2, 3):
+              search_in_google_app(raw)
+              time.sleep(8)
+              dismiss_popups(10)
               snap(f"2-results-{attempt}")
               if find(r"unusual traffic|not a robot"):
                   fail("Google showed a CAPTCHA to this runner. Stopping.")
               if on_voice_screen():
                   print("Voice search screen showed up, retrying")
                   continue
-              if open_result():
+              if still_on_results():
+                  # Did not redirect by itself: tap the result for this domain
+                  top = int(d.window_size()[1] * 0.18)
+                  if not tap(MATCH, timeout=20, min_y=top):
+                      print("No result tap, retrying")
+                      continue
                   time.sleep(10)
-                  dismiss_popups(20)
-                  opened = True
-                  break
+                  dismiss_popups(15)
+              opened = True
+              break
           if not opened:
-              fail(f"No result matched {MATCH!r} (see 2-results screenshots)")
+              fail("Could not open the URL from Google app (see 2-results screenshots)")
 
           pkg = current_pkg()
           print("Foreground app:", pkg)
           snap("3-page")
-          if pkg == CHROME:
-              fail("Result opened in full Chrome, which has no share.google link.")
 
-          # ---- Share -> read link from the sheet, else tap Copy and read clipboard ----
+          # ---- Tap the share icon (Google app viewer or Chrome) ----
           if not press_share():
               fail("Share button not found")
           time.sleep(5)
           snap("4-share-sheet")
 
+          # ---- Read the link from the share sheet, else tap Copy ----
           m = LINK.search(d.dump_hierarchy())
           if not m and tap(r"^copy( link| text| to clipboard)?$"):
               time.sleep(2)
-              m = LINK.search(d.clipboard or "")
+              snap("5-after-copy")
+              clip = d.clipboard or ""
+              m = LINK.search(clip) or re.search(r"https?://\S+", clip)
           if not m:
-              fail("No share.google link. See the screenshots (Google app may be too old).")
+              fail("No link found after Share/Copy. See the screenshots.")
 
           link = m.group(0)
           print("SHARE LINK:", link)
           with open("out/link.txt", "w") as f:
               f.write(link + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write(f"### Share link\n{link}\n\nDevice: {os.environ.get('DEVICE_CHOICE')}\n")
+              f.write(f"### Share link\n{link}\n")
           PY
 
-      - name: Run on emulator (spoof, then share)
+      - name: Run on emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          QUERY: ${{ inputs.query || 'https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/' }}
         with:
-          api-level: ${{ inputs.api_level || '34' }}
-          target: google_apis
+          api-level: 35
+          target: google_apis_playstore
           arch: x86_64
           profile: pixel_6
-          cores: 2
-          ram-size: 3072M
-          disk-size: 8G
-          emulator-boot-timeout: 900
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot -writable-system
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: ./spoof.sh && python share.py
+          script: python share.py
 
       - name: Upload link and screenshots
         if: always()
