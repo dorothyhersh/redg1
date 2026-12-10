@@ -46,8 +46,14 @@ jobs:
           MATCH = re.escape(DOMAIN)
           LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
+          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:6]
+          WORDS = (" ".join(path_words) + " " + DOMAIN).strip()
+
           os.makedirs("out", exist_ok=True)
           d = u2.connect()
+
+          # Disable Chrome so links can only open inside the Google app
+          print(d.shell(["pm", "disable-user", "--user", "0", CHROME]))
 
           def snap(name):
               d.screenshot(f"out/{name}.png")
@@ -132,7 +138,10 @@ jobs:
           print("Searching full URL:", raw)
           opened = False
           for attempt in (1, 2, 3):
-              search_in_google_app(raw)
+              # Attempts 1-2: full URL. Attempt 3: words from the URL (fallback)
+              q = raw if attempt < 3 else WORDS
+              print(f"Attempt {attempt}, query:", q)
+              search_in_google_app(q)
               time.sleep(8)
               dismiss_popups(10)
               snap(f"2-results-{attempt}")
@@ -157,8 +166,10 @@ jobs:
           pkg = current_pkg()
           print("Foreground app:", pkg)
           snap("3-page")
+          if pkg != PKG:
+              fail(f"Page is not in the Google app (foreground: {pkg}).")
 
-          # ---- Tap the share icon (Google app viewer or Chrome) ----
+          # ---- Tap the share icon in the Google app viewer ----
           if not press_share():
               fail("Share button not found")
           time.sleep(5)
