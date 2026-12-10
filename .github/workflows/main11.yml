@@ -1,0 +1,36 @@
+name: Shorten URL
+
+on:
+  workflow_dispatch:
+    inputs:
+      long_url:
+        description: "Long URL to shorten (must start with http:// or https://)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  shorten:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create short link with TinyURL
+        env:
+          LONG_URL: ${{ inputs.long_url }}
+        run: |
+          if [[ ! "$LONG_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+            echo "::error::Enter a full URL starting with http:// or https://"
+            exit 1
+          fi
+
+          SHORT_URL=$(curl --fail --silent --show-error --max-time 30 --get \
+            --data-urlencode "url=$LONG_URL" \
+            https://tinyurl.com/api-create.php)
+
+          if [[ ! "$SHORT_URL" =~ ^https://tinyurl\.com/ ]]; then
+            echo "::error::TinyURL did not return a short link"
+            exit 1
+          fi
+
+          echo "Short URL: $SHORT_URL"
+          echo "**Short URL:** $SHORT_URL" >> "$GITHUB_STEP_SUMMARY"
