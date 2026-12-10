@@ -33,9 +33,12 @@ jobs:
           import uiautomator2 as u2
 
           PKG = "com.google.android.googlequicksearchbox"
-          QUERY = os.environ["QUERY"].strip()
-          if not re.fullmatch(r"[A-Za-z0-9.-]+", QUERY):
-              sys.exit("Query must be a domain name, e.g. foodiesposts.com")
+          raw = os.environ.get("QUERY", "").strip().strip("\"'").lower()
+          raw = re.sub(r"^https?://", "", raw)
+          QUERY = re.sub(r"^www\.", "", raw).split("/")[0] or "foodiesposts.com"
+          print("Searching for:", repr(QUERY))
+          if not re.fullmatch(r"[a-z0-9.-]+", QUERY):
+              sys.exit(f"Query must be a domain name, got {QUERY!r}")
           NAME = QUERY.split(".")[0]
           LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
@@ -127,7 +130,7 @@ jobs:
       - name: Run on emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          QUERY: ${{ inputs.query }}
+          QUERY: ${{ inputs.query || 'foodiesposts.com' }}
         with:
           api-level: 35
           target: google_apis_playstore
