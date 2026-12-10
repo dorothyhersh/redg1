@@ -43,11 +43,11 @@ jobs:
           if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", DOMAIN):
               sys.exit(f"Not a valid URL: {raw!r}")
 
-          MATCH = re.escape(DOMAIN)
           LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
           path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:6]
           WORDS = (" ".join(path_words) + " " + DOMAIN).strip()
+          MATCH = ".*".join(re.escape(w) for w in path_words[:4]) or re.escape(DOMAIN)
 
           os.makedirs("out", exist_ok=True)
           d = u2.connect()
@@ -134,40 +134,49 @@ jobs:
                   return True
               return tap(r"^(more options|more)$", timeout=5) and tap(r"^share", timeout=5)
 
-          # ---- Search the FULL URL in the Google app ----
-          print("Searching full URL:", raw)
+          def open_result():
+              top = int(d.window_size()[1] * 0.18)
+              if tap(MATCH, timeout=30, min_y=top):
+                  return True
+              return tap(re.escape(DOMAIN), timeout=10, min_y=top)
+
+          def page_is_open():
+              # The article viewer has a Share button; results/blank screens do not
+              return (not still_on_results()) and find(r"^(share( link| page)?|more options)$") is not None
+
+          # ---- Search in the Google app, tap the result, stay in the Google app ----
+          # A raw URL as the query makes the Google app try to hand off to a
+          # browser. With Chrome disabled it shows a blank screen, so the
+          # search uses the URL's own words + domain and taps the matching result.
+          print("Target URL:", raw)
           opened = False
-          for attempt in (1, 2, 3):
-              # Attempts 1-2: full URL. Attempt 3: words from the URL (fallback)
-              q = raw if attempt < 3 else WORDS
-              print(f"Attempt {attempt}, query:", q)
-              search_in_google_app(q)
-              time.sleep(8)
-              dismiss_popups(10)
+          for attempt in (1, 2):
+              print(f"Attempt {attempt}, query:", WORDS)
+              search_in_google_app(WORDS)
               snap(f"2-results-{attempt}")
               if find(r"unusual traffic|not a robot"):
                   fail("Google showed a CAPTCHA to this runner. Stopping.")
               if on_voice_screen():
                   print("Voice search screen showed up, retrying")
                   continue
-              if still_on_results():
-                  # Did not redirect by itself: tap the result for this domain
-                  top = int(d.window_size()[1] * 0.18)
-                  if not tap(MATCH, timeout=20, min_y=top):
-                      print("No result tap, retrying")
-                      continue
-                  time.sleep(10)
-                  dismiss_popups(15)
-              opened = True
-              break
+              if not still_on_results():
+                  print("Results page not visible (blank?), retrying")
+                  continue
+              if not open_result():
+                  print("No matching result to tap, retrying")
+                  continue
+              time.sleep(10)
+              dismiss_popups(20)
+              snap(f"3-page-{attempt}")
+              if current_pkg() == PKG and page_is_open():
+                  opened = True
+                  break
+              print("Page not open in Google app, retrying")
           if not opened:
-              fail("Could not open the URL from Google app (see 2-results screenshots)")
+              fail("Could not open the page in the Google app (see 2-results and 3-page screenshots)")
 
-          pkg = current_pkg()
-          print("Foreground app:", pkg)
+          print("Foreground app:", current_pkg())
           snap("3-page")
-          if pkg != PKG:
-              fail(f"Page is not in the Google app (foreground: {pkg}).")
 
           # ---- Tap the share icon in the Google app viewer ----
           if not press_share():
