@@ -34,6 +34,7 @@ jobs:
           import uiautomator2 as u2
 
           PKG = "com.google.android.googlequicksearchbox"
+          CHROME = "com.android.chrome"
           raw = os.environ.get("QUERY", "").strip().strip("\"'")
           if not re.match(r"^https?://", raw):
               raw = "https://" + raw
@@ -42,14 +43,11 @@ jobs:
           if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", DOMAIN):
               sys.exit(f"Not a valid URL: {raw!r}")
 
-          # Search the plain URL (no site: operator). The Google app
-          # opens the page directly, then we just share it.
-          SEARCH_QUERY = raw
-          print("Searching for:", repr(SEARCH_QUERY))
-
-          # Fallback only if the app shows a results page instead
-          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:4]
-          MATCH = ".*".join(re.escape(w) for w in path_words) if path_words else re.escape(DOMAIN)
+          # Plan B words (no site: operator), only used if typing the URL
+          # opens full Chrome instead of the Google app's own viewer.
+          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:6]
+          WORDS = " ".join(path_words) or DOMAIN
+          MATCH = ".*".join(re.escape(w) for w in path_words[:4]) or re.escape(DOMAIN)
 
           LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
 
@@ -82,51 +80,84 @@ jobs:
                   time.sleep(2)
               return False
 
-          def dismiss_popups():
-              for _ in range(4):
-                  if not tap(r"^(no thanks|not now|skip|got it|use without an account|accept all|i agree|don.t allow)$", timeout=4):
-                      break
-                  time.sleep(2)
+          POPUP = r"^(no thanks|not now|skip|got it|use without an account|accept all|i agree|don.t allow|dismiss)$"
+
+          def dismiss_popups(wait=0):
+              """Keep clearing popups for `wait` seconds (they appear late,
+              e.g. Chrome's notification prompt after the page starts loading)."""
+              end = time.time() + wait
+              while True:
+                  if d(resourceId=CHROME + ":id/negative_button").click_exists(timeout=0.5):
+                      time.sleep(1)
+                  elif find(POPUP):
+                      tap(POPUP, timeout=2)
+                      time.sleep(1)
+                  elif time.time() >= end:
+                      return
+                  else:
+                      time.sleep(1)
 
           def fail(msg):
               snap("failure")
               sys.exit(msg)
+
+          def current_pkg():
+              try:
+                  return d.app_current().get("package", "")
+              except Exception:
+                  return ""
+
+          def search_in_google_app(query):
+              d.app_start(PKG, stop=True)
+              time.sleep(8)
+              dismiss_popups(5)
+              box = d(resourceId=PKG + ":id/googleapp_facade_search_box")
+              if not box.click_exists(timeout=15):
+                  fail("Google app search box not found")
+              time.sleep(3)
+              d.send_keys(query, clear=True)
+              time.sleep(1)
+              d.press("enter")
+              time.sleep(8)
+              dismiss_popups(20)
 
           def press_share(timeout=15):
               if tap(r"^share( link| page)?$", timeout=timeout):
                   return True
               return tap(r"^(more options|more)$", timeout=5) and tap(r"^share", timeout=5)
 
-          # 1. Launch the Google app
-          d.app_start(PKG, stop=True)
-          time.sleep(10)
-          dismiss_popups()
-          snap("1-app")
-
-          # 2. Search the plain URL in the Google app
-          d.shell(["am", "start", "-a", "android.intent.action.WEB_SEARCH",
-                   "-p", PKG, "--es", "query", SEARCH_QUERY])
-          time.sleep(12)
-          dismiss_popups()
+          # ---- Plan A: type the plain URL into the Google app ----
+          print("Plan A: searching", repr(raw))
+          search_in_google_app(raw)
           snap("2-opened")
           if find(r"unusual traffic|not a robot"):
               fail("Google showed a CAPTCHA to this runner. Stopping.")
+          print("Foreground app:", current_pkg())
 
-          # 3. Share the page (it should already be open)
-          if not press_share():
-              # Fallback: results page shown, open the matching result
+          if current_pkg() == CHROME:
+              # Full Chrome only shares the plain page URL (no share.google
+              # link), so go back to the Google app and open a result instead.
+              print("Opened in Chrome. Plan B: searching", repr(WORDS))
+              search_in_google_app(WORDS)
+              snap("2b-results")
               height = d.window_size()[1]
-              if not tap(MATCH, timeout=20, min_y=int(height * 0.18)):
-                  fail("Page did not open and no result matched")
-              time.sleep(12)
-              dismiss_popups()
-              snap("3-page")
-              if not press_share():
-                  fail("Share button not found")
+              if not tap(MATCH, timeout=30, min_y=int(height * 0.18)):
+                  fail(f"No result matched {MATCH!r} on the results page")
+              time.sleep(10)
+              dismiss_popups(20)
+              print("Foreground app:", current_pkg())
+
+          snap("3-page")
+          if current_pkg() == CHROME:
+              fail("Page still opens in full Chrome, which has no share.google link.")
+
+          # ---- Share the page ----
+          if not press_share():
+              fail("Share button not found")
           time.sleep(5)
           snap("4-share-sheet")
 
-          # 4. Read the link from the share sheet, else copy it
+          # ---- Read the link from the share sheet, else copy it ----
           m = LINK.search(d.dump_hierarchy())
           if not m and tap(r"^copy( link| text| to clipboard)?$"):
               time.sleep(2)
