@@ -2,13 +2,20 @@ name: Collect share.google links
 
 on:
   workflow_dispatch:
-  # schedule:
-  #   - cron: "0 6 * * *"
+    inputs:
+      query:
+        description: "Site to share (e.g. example.com)"
+        required: true
+        default: "https://apiguinee.org/4/11b4458d505caf7879f5617fa4fd9bc6"
+      count:
+        description: "How many links to collect"
+        required: true
+        default: "5"
 
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +24,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Hardware acceleration for the emulator (required on GitHub runners)
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -26,9 +32,13 @@ jobs:
 
       - name: Run script on Android emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          QUERY: ${{ github.event.inputs.query || 'fast.com' }}
+          TARGET_LINKS: ${{ github.event.inputs.count || '5' }}
+          MAX_ATTEMPTS: ${{ (github.event.inputs.count || 5) * 3 }}
         with:
           api-level: 34
-          target: google_apis          # includes Chrome + Google app, and allows adb root
+          target: google_apis
           arch: x86_64
           profile: pixel_5
           disable-animations: true
