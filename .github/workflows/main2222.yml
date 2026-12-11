@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       query:
-        description: "Site to share (e.g. example.com)"
+        description: "Full URL to share (e.g. https://fast.com)"
         required: true
-        default: "fast.com"
+        default: "https://fast.com"
       count:
         description: "How many links to collect"
         required: true
@@ -33,7 +33,7 @@ jobs:
       - name: Run script on Android emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          QUERY: ${{ github.event.inputs.query || 'fast.com' }}
+          QUERY: ${{ github.event.inputs.query || 'https://fast.com' }}
           TARGET_LINKS: ${{ github.event.inputs.count || '5' }}
         with:
           api-level: 34
