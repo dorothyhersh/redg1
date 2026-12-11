@@ -29,7 +29,7 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Run Emulator + Force Google App only
+      - name: Run emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -43,67 +43,19 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
           script: |
-            echo "=== Emulator ready ==="
-            adb devices
-            adb shell getprop ro.build.version.release
-
-            echo ">>> Disabling Chrome and other browsers..."
-            adb shell am force-stop com.android.chrome || true
+            adb shell settings put global hide_error_dialogs 1
             adb shell pm disable-user --user 0 com.android.chrome || true
-            adb shell pm disable com.android.chrome || true
-
-            adb shell am force-stop com.chrome.beta || true
-            adb shell pm disable-user --user 0 com.chrome.beta || true
-
-            adb shell am force-stop com.chrome.dev || true
-            adb shell pm disable-user --user 0 com.chrome.dev || true
-
-            adb shell am force-stop com.chrome.canary || true
-            adb shell pm disable-user --user 0 com.chrome.canary || true
-
-            adb shell am force-stop com.google.android.apps.chrome || true
-            adb shell pm disable-user --user 0 com.google.android.apps.chrome || true
-
-            adb shell am force-stop org.chromium.chrome || true
-            adb shell pm disable-user --user 0 org.chromium.chrome || true
-
-            adb shell am force-stop com.android.browser || true
-            adb shell pm disable-user --user 0 com.android.browser || true
-
-            adb shell am force-stop com.sec.android.app.sbrowser || true
-            adb shell pm disable-user --user 0 com.sec.android.app.sbrowser || true
-
-            adb shell am force-stop org.mozilla.firefox || true
-            adb shell pm disable-user --user 0 org.mozilla.firefox || true
-
-            adb shell am force-stop com.brave.browser || true
-            adb shell pm disable-user --user 0 com.brave.browser || true
-
-            echo ">>> Enabling Google App..."
-            adb shell pm enable com.google.android.googlequicksearchbox || true
-            adb shell pm enable --user 0 com.google.android.googlequicksearchbox || true
-
             adb shell input keyevent 82
-            adb shell settings put global window_animation_scale 0
-            adb shell settings put global transition_animation_scale 0
-            adb shell settings put global animator_duration_scale 0
-
-            sleep 6
-
-            echo "=== Currently enabled packages ==="
-            adb shell pm list packages -e | grep -Ei 'chrome|browser|googlequicksearchbox|webview' || true
-
+            sleep 60
             python collect_share_links.py
-
-            echo "===== links.txt ====="
-            cat links.txt || true
-            echo "====================="
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: share-google-links
-          path: links.txt
+          path: |
+            links.txt
+            debug/
           if-no-files-found: warn
           retention-days: 14
