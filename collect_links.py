@@ -1,5 +1,6 @@
 import os
 import re
+import shlex
 import subprocess
 import time
 import urllib.parse
@@ -8,20 +9,22 @@ from pathlib import Path
 
 OUTPUT_FILE = Path("links.txt")
 
-QUERY = os.environ.get("QUERY", "fast.com")                  # the single site to share
+_raw_query = os.environ.get("QUERY", "https://fast.com").strip()
+URL = _raw_query if _raw_query.startswith("http") else "https://" + _raw_query
+HOST = urllib.parse.urlparse(URL).netloc
+
 TARGET_LINKS = int(os.environ.get("TARGET_LINKS", "5"))      # how many links to collect
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "15"))     # give up after this many tries
 MAX_DUPLICATE_STREAK = 3                                     # stop if Google keeps returning the same link
 
 PACKAGE = "com.google.android.googlequicksearchbox"
 
-WAIT_AFTER_SEARCH = 6    # results page load
-WAIT_AFTER_OPEN = 6      # site page load
+WAIT_AFTER_OPEN = 8      # site page load
 UI_RETRIES = 3
 UI_RETRY_DELAY = 1.5
 
 # Fallback position of the Share icon in a custom-tab toolbar, as a fraction
-# of the screen (from your screenshot: x=464/720, y=135/1600).
+# of the screen (x=464/720, y=135/1600 on your phone).
 SHARE_ICON_RATIO = (0.645, 0.084)
 
 # English + Urdu labels
@@ -29,8 +32,9 @@ SHARE_PATTERNS = [r"^share$", r"^share link$", r"^share\b", r"اشتراک"]
 MENU_PATTERNS = [r"^more options$", r"^more$", r"^menu$", r"^customize and control"]
 COPY_PATTERNS = [r"^copy$", r"^copy link$", r"^copy url$", r"^copy to clipboard$",
                  r"^copy\b", r"کاپی"]
-
-USE_PACKAGE = False  # set in main() after checking the phone
+# First-run / permission prompts to dismiss (order matters: refusals first)
+DISMISS_PATTERNS = [r"^no thanks$", r"^no, thanks$", r"^not now$", r"^skip$",
+                    r"^got it$", r"^dismiss$", r"^i agree$", r"^accept all$"]
 
 
 # --------------------------------------------------------------------------
@@ -78,20 +82,22 @@ def start_failed(output):
     )
 
 
-def open_url(url):
-    """Open a URL in the Google app if present, otherwise the default browser."""
-    cmd = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url]
-    if USE_PACKAGE:
-        cmd += ["-p", PACKAGE]
-    result = adb(*cmd)
-    output = (result.stdout or "") + (result.stderr or "")
-    print(output.strip(), flush=True)
-    if start_failed(output) and USE_PACKAGE:
-        print("[!] Google app couldn't open it, using default browser...", flush=True)
-        result = adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url)
-        output = (result.stdout or "") + (result.stderr or "")
-        print(output.strip(), flush=True)
-    return not start_failed(output)
+def open_in_google_app(url):
+    """Open the full URL inside the Google app only (never the browser)."""
+    q = shlex.quote(url)
+    attempts = [
+        # Same as typing/pasting the URL into the Google app search bar
+        f"am start -a android.intent.action.WEB_SEARCH -e query {q} -p {PACKAGE}",
+        # Direct view intent handled by the Google app
+        f"am start -a android.intent.action.VIEW -d {q} -p {PACKAGE}",
+    ]
+    for cmd in attempts:
+        result = adb("shell", cmd)
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        print(output, flush=True)
+        if not start_failed(output):
+            return True
+    return False
 
 
 def press_back(times=1):
@@ -166,15 +172,6 @@ def find_node(root, patterns):
     return None
 
 
-def find_result_node(root, query, min_y=300):
-    """First on-screen node containing the query text, below the search bar."""
-    q = query.lower()
-    for label, desc, b in labelled_nodes(root):
-        if b[1] >= min_y and (q in label.lower() or q in desc.lower()):
-            return b
-    return None
-
-
 def tap_bounds(b):
     x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
     adb("shell", "input", "tap", str(x), str(y))
@@ -191,31 +188,20 @@ def wait_and_tap(patterns, what):
     return False
 
 
+def dismiss_prompts(rounds=3):
+    """Tap away first-run / notification / consent prompts if present."""
+    for _ in range(rounds):
+        b = find_node(dump_ui(), DISMISS_PATTERNS)
+        if not b:
+            return
+        tap_bounds(b)
+        print("[+] Dismissed a prompt", flush=True)
+        time.sleep(1.5)
+
+
 # --------------------------------------------------------------------------
 # Steps
 # --------------------------------------------------------------------------
-def open_result(query):
-    """From the results page, open the site."""
-    for _ in range(UI_RETRIES):
-        b = find_result_node(dump_ui(), query)
-        if b:
-            tap_bounds(b)
-            print("[+] Tapped search result", flush=True)
-            time.sleep(WAIT_AFTER_OPEN)
-            return True
-        time.sleep(UI_RETRY_DELAY)
-
-    debug_screen("results page")
-
-    # Fallback for domain-style queries: open the site directly
-    if "." in query and " " not in query:
-        print("[!] Result not found, opening the site directly...", flush=True)
-        if open_url("https://" + query):
-            time.sleep(WAIT_AFTER_OPEN)
-            return True
-    return False
-
-
 def tap_share():
     root = dump_ui()
 
@@ -226,7 +212,7 @@ def tap_share():
         print("[+] Tapped: Share icon", flush=True)
         return True
 
-    # 2) Share inside the three-dot menu (normal browser)
+    # 2) Share inside the three-dot menu
     menu = find_node(root, MENU_PATTERNS)
     if menu:
         tap_bounds(menu)
@@ -315,32 +301,32 @@ def get_clipboard():
 # --------------------------------------------------------------------------
 # Main flow
 # --------------------------------------------------------------------------
-def search_and_copy(query):
-    print(f"\n[+] Searching: {query}", flush=True)
+def share_once(url):
+    print(f"\n[+] Opening in Google app: {url}", flush=True)
 
-    search_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(query)
+    # Start from a clean Google app each attempt
+    adb("shell", "am", "force-stop", PACKAGE)
+    time.sleep(1)
 
-    if not open_url(search_url):
-        print("[-] Search launch failed.", flush=True)
+    # Step 1: open the full URL directly in the Google app
+    if not open_in_google_app(url):
+        print("[-] The Google app could not open the URL (no browser fallback).", flush=True)
+        debug_screen("after failed launch")
         return None
-    time.sleep(WAIT_AFTER_SEARCH)
+    time.sleep(WAIT_AFTER_OPEN)
 
-    # Step 1: open the site from the results, unless the page with the
-    # Share icon is already showing (Chrome often opens the site directly)
-    if find_node(dump_ui(), SHARE_PATTERNS):
-        print("[+] Site page already open, Share icon visible.", flush=True)
-    elif not open_result(query):
-        print("[-] Could not open the search result.", flush=True)
-        return None
+    # Step 2: clear any first-run / notification prompts
+    dismiss_prompts()
+    time.sleep(1)
 
-    # Step 2: tap the Share icon
+    # Step 3: tap the Share icon
     tap_share()
     time.sleep(1.5)
 
-    # Step 3: read the text shown in the share sheet
+    # Step 4: read the share-sheet text ("Title https://share.google/...")
     preview = read_share_text()
 
-    # Step 4: tap Copy in the share sheet
+    # Step 5: tap Copy
     if not tap_copy():
         print("[-] Could not find the Copy button.", flush=True)
         press_back()
@@ -348,7 +334,7 @@ def search_and_copy(query):
 
     time.sleep(1)
 
-    # Prefer what is really on the clipboard; fall back to the sheet text
+    # Prefer the real clipboard; fall back to the share-sheet text
     clip = clean_share_text(get_clipboard())
     if clip:
         return clip
@@ -356,18 +342,16 @@ def search_and_copy(query):
 
 
 def main():
-    global USE_PACKAGE
-
     print("=" * 45)
-    print(" GOOGLE SEARCH AUTOMATION (SHARE -> COPY)")
+    print(" GOOGLE APP SHARE -> COPY AUTOMATION")
     print("=" * 45, flush=True)
-    print(f"[+] QUERY={QUERY}  TARGET_LINKS={TARGET_LINKS}  MAX_ATTEMPTS={MAX_ATTEMPTS}", flush=True)
+    print(f"[+] URL={URL}  TARGET_LINKS={TARGET_LINKS}  MAX_ATTEMPTS={MAX_ATTEMPTS}", flush=True)
 
     check_device()
 
-    USE_PACKAGE = package_installed(PACKAGE)
-    print("[+] Google app found." if USE_PACKAGE
-          else "[!] Google app not installed, using default browser.", flush=True)
+    if not package_installed(PACKAGE):
+        raise RuntimeError("Google app is not installed on this device.")
+    print("[+] Google app found.", flush=True)
 
     saved = set()
     if OUTPUT_FILE.exists():
@@ -382,7 +366,7 @@ def main():
         print(f"\n========== ATTEMPT {attempts} "
               f"({new_links}/{TARGET_LINKS} links saved) ==========", flush=True)
 
-        link = search_and_copy(QUERY)
+        link = share_once(URL)
 
         if not link:
             print("[!] No copied link captured.", flush=True)
@@ -402,13 +386,11 @@ def main():
                   "stopping.", flush=True)
             break
 
-        # close the site page and results page before the next attempt
         press_back(2)
         time.sleep(2)
 
     print(f"\n[+] Collected {new_links} new link(s) in {attempts} attempt(s).", flush=True)
-
-    print("\n[+] COMPLETED!", flush=True)
+    print("\n[+] COMPLETED!")
     print("[+] File:", OUTPUT_FILE.resolve())
 
 
