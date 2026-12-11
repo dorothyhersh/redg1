@@ -23,8 +23,8 @@ sleep 2
 adb devices
 adb shell pm list packages | grep -E "chrome|googlequicksearchbox" || true
 
+export MAX_ATTEMPTS=$(( ${TARGET_LINKS:-5} * 3 ))
 echo "QUERY=$QUERY  TARGET_LINKS=$TARGET_LINKS  MAX_ATTEMPTS=$MAX_ATTEMPTS"
-
 # Run the script; keep going on failure so logs are still saved
 python3 -u collect_links.py 2>&1 | tee artifacts/run.log
 
