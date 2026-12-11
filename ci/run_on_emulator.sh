@@ -7,7 +7,7 @@ adb root || true
 sleep 3
 adb wait-for-device
 
-# Match the screen your script's fallback tap position was measured on
+# Match the screen size the script's fallback tap position was measured on
 adb shell wm size 720x1600
 adb shell wm density 320
 
@@ -23,10 +23,11 @@ sleep 2
 adb devices
 adb shell pm list packages | grep -E "chrome|googlequicksearchbox" || true
 
-# Run your script (keep going even if it fails so we still get logs)
+echo "QUERY=$QUERY  TARGET_LINKS=$TARGET_LINKS  MAX_ATTEMPTS=$MAX_ATTEMPTS"
+
+# Run the script; keep going on failure so logs are still saved
 python3 -u collect_links.py 2>&1 | tee artifacts/run.log
 
-# Debug info for the artifact
 adb exec-out screencap -p > artifacts/final.png || true
 adb logcat -d > artifacts/logcat.txt || true
 
