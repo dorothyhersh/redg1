@@ -1,176 +1,40 @@
 import re
+import shlex
 import subprocess
+import sys
 import time
-import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 OUTPUT_FILE = Path("links.txt")
+DEBUG_DIR = Path("debug")
 
-QUERY = "https://fast.com"          # the single site to share
-TARGET_LINKS = 15                   # lowered for CI stability
+QUERY = "fast.com"
+TARGET_LINKS = 15
 MAX_ATTEMPTS = 18
+MAX_FAIL_STREAK = 3
 MAX_DUPLICATE_STREAK = 4
 
 PACKAGE = "com.google.android.googlequicksearchbox"
 
-WAIT_AFTER_SEARCH = 10              # increased for emulator
-WAIT_AFTER_OPEN = 10
-UI_RETRIES = 5
-UI_RETRY_DELAY = 2.0
-
-# Fallback position of the Share icon (custom-tab toolbar)
-SHARE_ICON_RATIO = (0.645, 0.084)
-
-# English + Urdu labels
 SHARE_PATTERNS = [r"^share$", r"^share link$", r"^share\b", r"اشتراک"]
-MENU_PATTERNS = [r"^more options$", r"^more$", r"^menu$", r"^customize and control"]
-COPY_PATTERNS = [
-    r"^copy$", r"^copy link$", r"^copy url$", r"^copy to clipboard$",
-    r"^copy\b", r"کاپی"
-]
-
-USE_PACKAGE = True   # FORCE Google App only
+MENU_PATTERNS = [r"^more options$", r"^more$", r"^menu$"]
 
 
-# --------------------------------------------------------------------------
-# ADB helpers
-# --------------------------------------------------------------------------
-def adb(*args, timeout=30):
-    return subprocess.run(
-        ["adb", *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+def adb(*args, timeout=60):
+    return subprocess.run(["adb", *args], capture_output=True, text=True,
+                          errors="replace", timeout=timeout)
 
 
-def check_device():
-    result = adb("devices")
-    devices = [
-        line.split()[0]
-        for line in result.stdout.splitlines()
-        if len(line.split()) >= 2 and line.split()[1] == "device"
-    ]
-    if not devices:
-        raise RuntimeError("No connected Android device!")
-    print("[+] Connected:", devices[0], flush=True)
-
-
-def package_installed(package):
-    result = adb("shell", "pm", "list", "packages", package)
-    return f"package:{package}" in result.stdout
-
-
-def screen_size():
-    result = adb("shell", "wm", "size")
-    m = re.search(r"(\d+)x(\d+)", result.stdout or "")
-    return (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
-
-
-def start_failed(output):
-    text = output.lower()
-    return (
-        "error" in text
-        or "unable to resolve" in text
-        or "exception" in text
-        or "does not exist" in text
-        or "activity not started" in text
-    )
-
-
-def open_url(url):
-    """
-    Force open ONLY with Google App.
-    Never fall back to Chrome / default browser.
-    """
-    print(f"[+] Opening with Google App only: {url}", flush=True)
-
-    # Method 1: Explicit package
-    cmd = [
-        "shell", "am", "start",
-        "-a", "android.intent.action.VIEW",
-        "-d", url,
-        "-p", PACKAGE,
-        "--activity-clear-task"
-    ]
-    result = adb(*cmd)
-    output = (result.stdout or "") + (result.stderr or "")
-    print(output.strip(), flush=True)
-
-    if not start_failed(output):
-        return True
-
-    # Method 2: WEB_SEARCH intent (Google App native)
-    print("[!] VIEW failed → trying WEB_SEARCH intent...", flush=True)
-    cmd = [
-        "shell", "am", "start",
-        "-a", "android.intent.action.WEB_SEARCH",
-        "--es", "query", url,
-        "-p", PACKAGE
-    ]
-    result = adb(*cmd)
-    output = (result.stdout or "") + (result.stderr or "")
-    print(output.strip(), flush=True)
-
-    if not start_failed(output):
-        return True
-
-    # Method 3: Direct Google search URL forced into Google App
-    print("[!] WEB_SEARCH failed → trying direct search URL...", flush=True)
-    search_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(url)
-    cmd = [
-        "shell", "am", "start",
-        "-a", "android.intent.action.VIEW",
-        "-d", search_url,
-        "-p", PACKAGE
-    ]
-    result = adb(*cmd)
-    output = (result.stdout or "") + (result.stderr or "")
-    print(output.strip(), flush=True)
-
-    if not start_failed(output):
-        return True
-
-    print("[-] All Google App launch methods failed!", flush=True)
-    return False
-
-
-def press_back(times=1):
-    for _ in range(times):
-        adb("shell", "input", "keyevent", "KEYCODE_BACK")
-        time.sleep(0.9)
-
-
-# --------------------------------------------------------------------------
-# UI automation (uiautomator dump + input tap)
-# --------------------------------------------------------------------------
-def dump_ui():
-    xml = ""
+def read_ui():
     try:
-        r = adb("exec-out", "uiautomator", "dump", "/dev/tty")
-        out = r.stdout or ""
+        out = adb("exec-out", "uiautomator", "dump", "/dev/tty").stdout or ""
         start, end = out.find("<?xml"), out.rfind("</hierarchy>")
-        if start != -1 and end != -1:
-            xml = out[start:end + len("</hierarchy>")]
-    except subprocess.TimeoutExpired:
-        pass
-
-    if not xml:
-        adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-        xml = (adb("shell", "cat", "/sdcard/ui.xml").stdout or "").strip()
-
-    if not xml.startswith("<"):
+        if start == -1 or end == -1:
+            return None
+        return ET.fromstring(out[start:end + len("</hierarchy>")])
+    except (subprocess.TimeoutExpired, ET.ParseError):
         return None
-    try:
-        return ET.fromstring(xml)
-    except ET.ParseError:
-        return None
-
-
-def parse_bounds(bounds):
-    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds or "")
-    return tuple(map(int, m.groups())) if m else None
 
 
 def labelled_nodes(root):
@@ -178,280 +42,170 @@ def labelled_nodes(root):
     if root is None:
         return nodes
     for node in root.iter("node"):
-        label = (node.get("text") or "").strip()
+        text = (node.get("text") or "").strip()
         desc = (node.get("content-desc") or "").strip()
-        b = parse_bounds(node.get("bounds"))
-        if (label or desc) and b:
-            nodes.append((label, desc, b))
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
+        if (text or desc) and m:
+            nodes.append((text, desc, tuple(map(int, m.groups()))))
     return nodes
-
-
-def debug_screen(where):
-    root = dump_ui()
-    nodes = labelled_nodes(root)
-    print(f"[debug] {where}: {len(nodes)} labelled items on screen", flush=True)
-    if root is None:
-        print("[debug] uiautomator dump returned nothing (page busy or blocked)", flush=True)
-    for label, desc, b in nodes[:40]:
-        print(f"[debug]   text={label[:50]!r} desc={desc[:50]!r} bounds={b}", flush=True)
 
 
 def find_node(root, patterns):
     nodes = labelled_nodes(root)
     for pattern in patterns:
         rx = re.compile(pattern, re.IGNORECASE)
-        for label, desc, b in nodes:
-            if rx.search(label) or rx.search(desc):
-                return b
+        for text, desc, bounds in nodes:
+            if rx.search(text) or rx.search(desc):
+                return bounds
     return None
 
 
-def find_result_node(root, query, min_y=300):
-    q = query.lower()
-    for label, desc, b in labelled_nodes(root):
-        if b[1] >= min_y and (q in label.lower() or q in desc.lower()):
-            return b
-    return None
-
-
-def tap_bounds(b):
-    x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+def tap(bounds):
+    x, y = (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
     adb("shell", "input", "tap", str(x), str(y))
 
 
-def wait_and_tap(patterns, what):
-    for _ in range(UI_RETRIES):
-        b = find_node(dump_ui(), patterns)
-        if b:
-            tap_bounds(b)
-            print(f"[+] Tapped: {what}", flush=True)
-            return True
-        time.sleep(UI_RETRY_DELAY)
-    return False
+def dump_ui():
+    """Read the screen, dismissing any 'isn't responding' popup first."""
+    for _ in range(6):
+        root = read_ui()
+        if not find_node(root, [r"isn't responding"]):
+            return root
+        print("[!] ANR popup, tapping Wait", flush=True)
+        button = find_node(root, [r"^wait$"])
+        if button:
+            tap(button)
+        time.sleep(5)
+    return None
 
 
-# --------------------------------------------------------------------------
-# Steps
-# --------------------------------------------------------------------------
-def open_result(query):
-    for _ in range(UI_RETRIES):
-        b = find_result_node(dump_ui(), query)
-        if b:
-            tap_bounds(b)
-            print("[+] Tapped search result", flush=True)
-            time.sleep(WAIT_AFTER_OPEN)
-            return True
-        time.sleep(UI_RETRY_DELAY)
-
-    debug_screen("results page")
-
-    # Fallback: open the site directly inside Google App
-    if "." in query and " " not in query:
-        print("[!] Result not found, opening the site directly in Google App...", flush=True)
-        if open_url("https://" + query.lstrip("https://").lstrip("http://")):
-            time.sleep(WAIT_AFTER_OPEN)
-            return True
-    return False
+def wait_for(finder, tries=8, delay=2):
+    for _ in range(tries):
+        found = finder(dump_ui())
+        if found:
+            return found
+        time.sleep(delay)
+    return None
 
 
-def tap_share():
-    root = dump_ui()
+def save_debug(name):
+    DEBUG_DIR.mkdir(exist_ok=True)
+    png = subprocess.run(["adb", "exec-out", "screencap", "-p"],
+                         capture_output=True, timeout=60).stdout
+    (DEBUG_DIR / f"{name}.png").write_bytes(png)
+    root = read_ui()
+    if root is not None:
+        ET.ElementTree(root).write(DEBUG_DIR / f"{name}.xml", encoding="utf-8")
+    for text, desc, bounds in labelled_nodes(root)[:40]:
+        print(f"[debug]   text={text[:60]!r} desc={desc[:60]!r} {bounds}", flush=True)
 
-    # 1) Share icon by label
-    b = find_node(root, SHARE_PATTERNS)
-    if b:
-        tap_bounds(b)
-        print("[+] Tapped: Share icon", flush=True)
+
+def search(query):
+    # force-stop gives every attempt a clean start
+    adb("shell", "am", "force-stop", PACKAGE)
+    r = adb("shell", "am", "start", "-W",
+            "-a", "android.intent.action.WEB_SEARCH",
+            "-p", PACKAGE, "--es", "query", shlex.quote(query))
+    output = (r.stdout or "") + (r.stderr or "")
+    print(output.strip(), flush=True)
+    return "Error" not in output and "Exception" not in output
+
+
+def find_result(root):
+    for text, desc, bounds in labelled_nodes(root):
+        # y >= 300 skips the search box
+        if bounds[1] >= 300 and QUERY in f"{text} {desc}".lower():
+            return bounds
+    return None
+
+
+def open_share_sheet():
+    button = wait_for(lambda root: find_node(root, SHARE_PATTERNS))
+    if not button:
+        menu = find_node(dump_ui(), MENU_PATTERNS)
+        if menu:
+            tap(menu)
+            button = wait_for(lambda root: find_node(root, SHARE_PATTERNS), tries=3)
+    if button:
+        tap(button)
         return True
-
-    # 2) Share inside three-dot menu
-    menu = find_node(root, MENU_PATTERNS)
-    if menu:
-        tap_bounds(menu)
-        print("[+] Opened menu", flush=True)
-        time.sleep(1.2)
-        if wait_and_tap(SHARE_PATTERNS, "Share (menu)"):
-            return True
-        debug_screen("menu")
-        press_back()
-
-    # 3) Fallback position
-    debug_screen("page toolbar")
-    w, h = screen_size()
-    x, y = int(w * SHARE_ICON_RATIO[0]), int(h * SHARE_ICON_RATIO[1])
-    adb("shell", "input", "tap", str(x), str(y))
-    print(f"[+] Tapped Share icon by position ({x},{y})", flush=True)
-    return True
-
-
-def read_share_text():
-    for _ in range(UI_RETRIES):
-        for label, desc, _b in labelled_nodes(dump_ui()):
-            for value in (label, desc):
-                if "share.google/" in value:
-                    print("[+] Share sheet text:", value, flush=True)
-                    return value
-        time.sleep(UI_RETRY_DELAY)
-    return None
-
-
-def clean_share_text(text):
-    if not text:
-        return None
-    m = re.search(r"https?://share\.google/\S+", text)
-    if not m:
-        return None
-    link = m.group(0)
-    if "…" in link or "..." in link:
-        return None
-    return link
-
-
-def tap_copy():
-    if wait_and_tap(COPY_PATTERNS, "Copy"):
-        return True
-    debug_screen("share sheet")
     return False
 
 
-# --------------------------------------------------------------------------
-# Clipboard reading
-# --------------------------------------------------------------------------
-def clipboard_cmd():
-    r = adb("shell", "cmd", "clipboard", "get-text")
-    out = (r.stdout or "").strip()
-    bad = ("unknown command", "no shell command", "exception", "error")
-    if r.returncode == 0 and out and not any(w in out.lower() for w in bad):
-        return out
+def find_url(root):
+    for text, desc, _ in labelled_nodes(root):
+        m = re.search(r"https?://\S+", f"{text} {desc}")
+        if m and "…" not in m.group(0) and "..." not in m.group(0):
+            return m.group(0)
     return None
 
 
-def clipboard_clipper():
-    r = adb("shell", "am", "broadcast", "-a", "clipper.get")
-    m = re.search(r'data="(.*)"', r.stdout or "")
-    if m and m.group(1):
-        return m.group(1).strip()
-    return None
-
-
-def get_clipboard():
-    for name, fn in (("cmd clipboard", clipboard_cmd),
-                     ("Clipper app", clipboard_clipper)):
-        try:
-            value = fn()
-        except subprocess.TimeoutExpired:
-            value = None
-        if value:
-            print(f"[+] Clipboard read via {name}", flush=True)
-            return value
-    return None
-
-
-# --------------------------------------------------------------------------
-# Main flow
-# --------------------------------------------------------------------------
-def search_and_copy(query):
-    print(f"\n[+] Searching: {query}", flush=True)
-
-    search_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(query)
-
-    if not open_url(search_url):
-        print("[-] Search launch failed (Google App).", flush=True)
+def collect_one(attempt):
+    if not search(QUERY):
+        print("[-] Search did not launch", flush=True)
         return None
-    time.sleep(WAIT_AFTER_SEARCH)
+    time.sleep(8)
 
-    # Already on the site page with Share icon?
-    if find_node(dump_ui(), SHARE_PATTERNS):
-        print("[+] Site page already open, Share icon visible.", flush=True)
-    elif not open_result(query):
-        print("[-] Could not open the search result.", flush=True)
+    result = wait_for(find_result)
+    if not result:
+        print("[-] Search result not found", flush=True)
+        save_debug(f"{attempt}_results")
+        return None
+    tap(result)
+    time.sleep(10)
+
+    if not open_share_sheet():
+        print("[-] Share button not found", flush=True)
+        save_debug(f"{attempt}_page")
         return None
 
-    # Tap Share
-    tap_share()
-    time.sleep(1.8)
-
-    # Read share sheet text
-    preview = read_share_text()
-
-    # Tap Copy
-    if not tap_copy():
-        print("[-] Could not find the Copy button.", flush=True)
-        press_back()
-        return clean_share_text(preview)
-
-    time.sleep(1.2)
-
-    # Prefer real clipboard
-    clip = clean_share_text(get_clipboard())
-    if clip:
-        return clip
-    return clean_share_text(preview)
+    # The Android share sheet previews the link, so no clipboard is needed
+    url = wait_for(find_url, tries=5)
+    if not url or "share.google/" not in url:
+        print(f"[-] No share.google link in share sheet (saw: {url})", flush=True)
+        save_debug(f"{attempt}_sheet")
+        return None
+    return url
 
 
 def main():
-    global USE_PACKAGE
+    info = adb("shell", "dumpsys", "package", PACKAGE).stdout or ""
+    version = re.search(r"versionName=(\S+)", info)
+    if not version:
+        sys.exit("[ERROR] Google app not found")
+    print("[+] Google app version:", version.group(1), flush=True)
 
-    print("=" * 50)
-    print(" GOOGLE SEARCH AUTOMATION (GOOGLE APP ONLY)")
-    print("=" * 50, flush=True)
+    saved = set(OUTPUT_FILE.read_text().splitlines()) if OUTPUT_FILE.exists() else set()
+    new = fails = dups = 0
 
-    check_device()
-
-    # Force Google App
-    USE_PACKAGE = True
-    if package_installed(PACKAGE):
-        print("[+] Google app is installed.", flush=True)
-    else:
-        print("[!] WARNING: Google app package not found!", flush=True)
-
-    saved = set()
-    if OUTPUT_FILE.exists():
-        saved.update(OUTPUT_FILE.read_text().splitlines())
-
-    new_links = 0
-    attempts = 0
-    dup_streak = 0
-
-    while new_links < TARGET_LINKS and attempts < MAX_ATTEMPTS:
-        attempts += 1
-        print(f"\n========== ATTEMPT {attempts} "
-              f"({new_links}/{TARGET_LINKS} links saved) ==========", flush=True)
-
-        link = search_and_copy(QUERY)
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        print(f"\n===== ATTEMPT {attempt} ({new}/{TARGET_LINKS}) =====", flush=True)
+        try:
+            link = collect_one(attempt)
+        except subprocess.TimeoutExpired:
+            print("[-] adb timed out", flush=True)
+            link = None
 
         if not link:
-            print("[!] No copied link captured.", flush=True)
+            fails += 1
         elif link in saved:
-            dup_streak += 1
-            print(f"[!] Same link as before, skipping: {link}", flush=True)
+            fails, dups = 0, dups + 1
+            print("[!] Duplicate:", link, flush=True)
         else:
-            with OUTPUT_FILE.open("a") as file:
-                file.write(link + "\n")
+            fails = dups = 0
+            new += 1
             saved.add(link)
-            new_links += 1
-            dup_streak = 0
-            print(f"[+] Link {new_links}/{TARGET_LINKS} saved: {link}", flush=True)
+            with OUTPUT_FILE.open("a") as f:
+                f.write(link + "\n")
+            print("[+] Saved:", link, flush=True)
 
-        if dup_streak >= MAX_DUPLICATE_STREAK:
-            print("[!] Google keeps returning the same share link → stopping.", flush=True)
+        if new >= TARGET_LINKS or fails >= MAX_FAIL_STREAK or dups >= MAX_DUPLICATE_STREAK:
             break
 
-        # Close pages
-        press_back(3)
-        time.sleep(2.5)
-
-    print(f"\n[+] Collected {new_links} new link(s) in {attempts} attempt(s).", flush=True)
-    print("\n[+] COMPLETED!", flush=True)
-    print("[+] File:", OUTPUT_FILE.resolve())
+    print(f"\n[+] Collected {new} new link(s)", flush=True)
+    if not new:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\n[!] Stopped.")
-    except subprocess.TimeoutExpired:
-        print("\n[ERROR] adb command timed out.")
-    except Exception as error:
-        print("\n[ERROR]", repr(error))
+    main()
