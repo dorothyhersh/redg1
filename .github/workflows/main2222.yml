@@ -1,283 +1,46 @@
-name: Google App Share Link
+name: Collect share.google links
 
 on:
   workflow_dispatch:
-    inputs:
-      query:
-        description: Full URL of the page to open and share
-        default: https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/
-
-      mode:
-        description: "viewer = tap a result inside the Google app (gives share.google link, needs a Google search). direct = Google app hands the URL to Chrome (plain URL only)."
-        type: choice
-        options:
-          - viewer
-          - direct
-        default: viewer
+  # schedule:
+  #   - cron: "0 6 * * *"
 
 jobs:
-  share:
+  collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install uiautomator2
-        run: pip install uiautomator2
-
+      # Hardware acceleration for the emulator (required on GitHub runners)
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Write automation script
-        run: |
-          cat > share.py <<'PY'
-          import os, re, shutil, subprocess, sys, time
-          import xml.etree.ElementTree as ET
-          import urllib.parse
-          import uiautomator2 as u2
-
-          PKG = "com.google.android.googlequicksearchbox"
-          CHROME = "com.android.chrome"
-          raw = os.environ.get("QUERY", "").strip().strip("\"'")
-          if not re.match(r"^https?://", raw):
-              raw = "https://" + raw
-          parsed = urllib.parse.urlsplit(raw)
-          DOMAIN = re.sub(r"^www\.", "", parsed.netloc.lower())
-          if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", DOMAIN):
-              sys.exit(f"Not a valid URL: {raw!r}")
-
-          LINK = re.compile(r"https://share\.google/[A-Za-z0-9_-]+")
-
-
-          path_words = [w for w in re.findall(r"[a-zA-Z]+", parsed.path) if len(w) > 2][:6]
-          WORDS = (" ".join(path_words) + " " + DOMAIN).strip()
-          MATCH = ".*".join(re.escape(w) for w in path_words[:4]) or re.escape(DOMAIN)
-          MODE = os.environ.get("MODE", "viewer")
-
-          os.makedirs("out", exist_ok=True)
-          d = u2.connect()
-
-          if MODE == "viewer":
-              # No Chrome, so results can only open in the Google app's own viewer
-              print(d.shell(["pm", "disable-user", "--user", "0", CHROME]))
-
-
-          def snap(name):
-              d.screenshot(f"out/{name}.png")
-              with open(f"out/{name}.xml", "w") as f:
-                  f.write(d.dump_hierarchy())
-
-          def find(pattern, min_y=0):
-              for n in ET.fromstring(d.dump_hierarchy().encode()).iter("node"):
-                  label = f"{n.get('text', '')} {n.get('content-desc', '')}".strip()
-                  if "EditText" in n.get("class", ""):
-                      continue
-                  if re.search(pattern, label, re.I):
-                      x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
-                      if y1 >= min_y and x2 > x1 and y2 > y1:
-                          return (x1 + x2) // 2, (y1 + y2) // 2
-              return None
-
-          def tap(pattern, timeout=20, min_y=0):
-              end = time.time() + timeout
-              while time.time() < end:
-                  pos = find(pattern, min_y)
-                  if pos:
-                      d.click(*pos)
-                      return True
-                  time.sleep(2)
-              return False
-
-          POPUP = r"^(no thanks|not now|skip|got it|use without an account|accept all|i agree|don.t allow|dismiss)$"
-
-          def dismiss_popups(wait=0):
-              """Keep clearing popups for `wait` seconds (they appear late,
-              e.g. Chrome's notification prompt after the page starts loading)."""
-              end = time.time() + wait
-              while True:
-                  if d(resourceId=CHROME + ":id/negative_button").click_exists(timeout=0.5):
-                      time.sleep(1)
-                  elif find(POPUP):
-                      tap(POPUP, timeout=2)
-                      time.sleep(1)
-                  elif time.time() >= end:
-                      return
-                  else:
-                      time.sleep(1)
-
-          def fail(msg):
-              snap("failure")
-              sys.exit(msg)
-
-          def current_pkg():
-              try:
-                  return d.app_current().get("package", "")
-              except Exception:
-                  return ""
-
-          def back_to_google_app():
-              d.press("home")
-              time.sleep(1)
-              d.app_start(PKG, stop=True)
-              time.sleep(8)
-              dismiss_popups(5)
-
-          def search_in_google_app(query):
-              back_to_google_app()
-              d.shell(["am", "start", "-a", "android.intent.action.WEB_SEARCH",
-                       "-p", PKG, "--es", "query", query])
-              time.sleep(12)
-              dismiss_popups(15)
-
-          ADB = shutil.which("adb") or "/usr/local/lib/android/sdk/platform-tools/adb"
-
-          def recover():
-              """The emulator sometimes drops to 'device offline'. Wait for it and reconnect."""
-              global d
-              subprocess.run([ADB, "reconnect", "offline"], timeout=30)
-              subprocess.run([ADB, "wait-for-device"], timeout=180)
-              end = time.time() + 120
-              while time.time() < end:
-                  out = subprocess.run([ADB, "shell", "getprop", "sys.boot_completed"],
-                                       capture_output=True, text=True).stdout.strip()
-                  if out == "1":
-                      break
-                  time.sleep(3)
-              time.sleep(5)
-              d = u2.connect()
-
-          _search_once = search_in_google_app
-
-          def search_in_google_app(query):
-              for _ in range(3):
-                  try:
-                      return _search_once(query)
-                  except Exception as e:
-                      print("Device problem:", type(e).__name__, str(e)[:120])
-                      recover()
-              return _search_once(query)
-
-          def on_voice_screen():
-              return d(resourceId=PKG + ":id/googleapp_voice_search_container").exists
-
-          def still_on_results():
-              # Search result pages show the All / Images / News tabs
-              return bool(find(r"^images$") and find(r"^news$"))
-
-          def press_share(timeout=15):
-              if current_pkg() != CHROME and tap(r"^share( link| page)?$", timeout=timeout):
-                  return True
-              # Chrome keeps Share inside its menu ("Customize and control Google Chrome")
-              menu = d(resourceId=CHROME + ":id/menu_button")
-              if menu.exists:
-                  menu.click()
-              elif not tap(r"^(more options|more|customize and control.*)$", timeout=5):
-                  return False
-              time.sleep(2)
-              snap("3b-menu")
-              return tap(r"^share", timeout=8)
-
-          def viewer_ready(allowed):
-              # A real page viewer has Share (or More options); blank screens,
-              # results pages and CAPTCHA pages do not
-              if current_pkg() not in allowed:
-                  return False
-              if find(r"unusual traffic|not a robot"):
-                  fail("Google showed a CAPTCHA to this runner. Stopping.")
-              if still_on_results():
-                  return False
-              return find(r"^(share( link| page)?|more options|customize and control.*)$") is not None
-
-          def open_result():
-              top = int(d.window_size()[1] * 0.18)
-              if tap(MATCH, timeout=30, min_y=top):
-                  return True
-              return tap(re.escape(DOMAIN), timeout=10, min_y=top)
-
-          opened = False
-          if MODE == "direct":
-              # The Google app treats a URL as navigation and hands it to Chrome
-              print("Searching full URL:", raw)
-              for attempt in (1, 2):
-                  search_in_google_app(raw)
-                  snap(f"2-results-{attempt}")
-                  if viewer_ready({PKG, CHROME}):
-                      opened = True
-                      break
-          else:
-              # Search the URL's words, tap the result, page opens in the Google app
-              print("Searching words:", WORDS)
-              for attempt in (1, 2):
-                  search_in_google_app(WORDS)
-                  snap(f"2-results-{attempt}")
-                  if find(r"unusual traffic|not a robot"):
-                      fail("Google showed a CAPTCHA to this runner. Stopping.")
-                  if on_voice_screen() or not still_on_results():
-                      print("No results page, retrying")
-                      continue
-                  if not open_result():
-                      print("No matching result to tap, retrying")
-                      continue
-                  time.sleep(10)
-                  dismiss_popups(20)
-                  snap(f"3-page-{attempt}")
-                  if viewer_ready({PKG}):
-                      opened = True
-                      break
-          if not opened:
-              fail("Could not open the page (see the 2-results and 3-page screenshots)")
-
-          print("Foreground app:", current_pkg())
-          snap("3-page")
-
-          # ---- Tap the share icon in the Google app viewer ----
-          if not press_share():
-              fail("Share button not found")
-          time.sleep(5)
-          snap("4-share-sheet")
-
-          # ---- Read the link from the share sheet, else tap Copy ----
-          tree = d.dump_hierarchy()
-          m = LINK.search(tree) or re.search(r"https?://[^\s\"<>&]*" + re.escape(DOMAIN) + r"[^\s\"<>&]*", tree)
-          if not m and tap(r"^copy( link| text| to clipboard)?$"):
-              time.sleep(2)
-              snap("5-after-copy")
-              clip = d.clipboard or ""
-              m = LINK.search(clip) or re.search(r"https?://\S+", clip)
-          if not m:
-              fail("No link found after Share/Copy. See the screenshots.")
-
-          link = m.group(0)
-          print("SHARE LINK:", link)
-          with open("out/link.txt", "w") as f:
-              f.write(link + "\n")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write(f"### Share link\n{link}\n")
-          PY
-
-      - name: Run on emulator
+      - name: Run script on Android emulator
         uses: reactivecircus/android-emulator-runner@v2
-        env:
-          MODE: ${{ inputs.mode || 'viewer' }}
-          QUERY: ${{ inputs.query || 'https://www.grunge.com/2337714/best-selling-artists-hard-rock-history/' }}
         with:
-          api-level: 35
-          target: google_apis_playstore
+          api-level: 34
+          target: google_apis          # includes Chrome + Google app, and allows adb root
           arch: x86_64
-          profile: pixel_6
-          ram-size: 4096M
-          emulator-options: -no-window -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          profile: pixel_5
           disable-animations: true
-          script: python share.py
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: bash ./ci/run_on_emulator.sh
 
-      - name: Upload link and screenshots
+      - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: share-result
-          path: out/
+          name: share-links
+          path: |
+            links.txt
+            artifacts/
+          if-no-files-found: warn
