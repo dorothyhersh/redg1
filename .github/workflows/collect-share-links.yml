@@ -1,0 +1,114 @@
+name: Collect share.google links
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-script:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Run Emulator + Force Google App only
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          heap-size: 512M
+          disk-size: 8G
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
+          script: |
+            set -e
+            echo "=== Emulator ready ==="
+            adb devices
+            adb shell getprop ro.build.version.release
+
+            # -------------------------------------------------------
+            # 1. Kill + DISABLE every Chrome / Browser package
+            # -------------------------------------------------------
+            echo ">>> Disabling Chrome and other browsers..."
+            for pkg in \
+              com.android.chrome \
+              com.chrome.beta \
+              com.chrome.dev \
+              com.chrome.canary \
+              com.google.android.apps.chrome \
+              org.chromium.chrome \
+              com.android.browser \
+              com.sec.android.app.sbrowser \
+              com.opera.browser \
+              com.opera.mini.native \
+              org.mozilla.firefox \
+              com.brave.browser
+            do
+              adb shell am force-stop "$pkg" 2>/dev/null || true
+              adb shell pm disable-user --user 0 "$pkg" 2>/dev/null || true
+              adb shell pm disable "$pkg" 2>/dev/null || true
+            done
+
+            # -------------------------------------------------------
+            # 2. Force enable Google App
+            # -------------------------------------------------------
+            echo ">>> Enabling Google App..."
+            adb shell pm enable com.google.android.googlequicksearchbox || true
+            adb shell pm enable --user 0 com.google.android.googlequicksearchbox || true
+
+            # -------------------------------------------------------
+            # 3. Clear defaults + unlock
+            # -------------------------------------------------------
+            adb shell cmd package set-home-activity com.google.android.googlequicksearchbox/.SearchActivity 2>/dev/null || true
+            adb shell input keyevent 82
+            adb shell settings put global window_animation_scale 0
+            adb shell settings put global transition_animation_scale 0
+            adb shell settings put global animator_duration_scale 0
+
+            sleep 6
+
+            # -------------------------------------------------------
+            # 4. Debug: show what is still enabled
+            # -------------------------------------------------------
+            echo "=== Currently enabled packages (browsers / google) ==="
+            adb shell pm list packages -e | grep -Ei 'chrome|browser|googlequicksearchbox|webview' || true
+
+            # -------------------------------------------------------
+            # 5. Run the script
+            # -------------------------------------------------------
+            python collect_share_links.py
+
+            echo "===== links.txt ====="
+            cat links.txt || true
+            echo "====================="
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: share-google-links
+          path: links.txt
+          if-no-files-found: warn
+          retention-days: 14
