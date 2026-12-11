@@ -1,31 +1,65 @@
-name: Collect share.google links
+
+name: Run Android Python Script
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  collect:
-    runs-on: self-hosted
-    timeout-minutes: 60
+  run-script:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
-      - name: Check phone is connected
-        run: adb devices
-
-      - name: Wake phone
-        run: |
-          adb shell input keyevent KEYCODE_WAKEUP
-          adb shell wm dismiss-keyguard
-
-      - name: Run script
-        run: python collect_links.py
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Setup Python
+        uses: actions/setup-python@v6
         with:
-          name: share-links
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Start Android Emulator and run script
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb wait-for-device
+            adb shell getprop sys.boot_completed
+
+            echo "Checking emulator..."
+            adb devices
+
+            echo "Checking Google app..."
+            adb shell pm list packages | grep googlequicksearchbox || true
+
+            echo "Running Python script..."
+            python script.py
+
+      - name: Upload collected links
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: collected-links
           path: links.txt
-          if-no-files-found: warn
+          if-no-files-found: ignore
+          retention-days: 7
