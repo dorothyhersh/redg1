@@ -6,7 +6,7 @@ on:
 jobs:
   run-script:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 55
 
     steps:
       - name: Checkout
@@ -43,45 +43,46 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
           script: |
-            set -e
             echo "=== Emulator ready ==="
             adb devices
             adb shell getprop ro.build.version.release
 
-            # -------------------------------------------------------
-            # 1. Kill + DISABLE every Chrome / Browser package
-            # -------------------------------------------------------
             echo ">>> Disabling Chrome and other browsers..."
-            for pkg in \
-              com.android.chrome \
-              com.chrome.beta \
-              com.chrome.dev \
-              com.chrome.canary \
-              com.google.android.apps.chrome \
-              org.chromium.chrome \
-              com.android.browser \
-              com.sec.android.app.sbrowser \
-              com.opera.browser \
-              com.opera.mini.native \
-              org.mozilla.firefox \
-              com.brave.browser
-            do
-              adb shell am force-stop "$pkg" 2>/dev/null || true
-              adb shell pm disable-user --user 0 "$pkg" 2>/dev/null || true
-              adb shell pm disable "$pkg" 2>/dev/null || true
-            done
+            adb shell am force-stop com.android.chrome || true
+            adb shell pm disable-user --user 0 com.android.chrome || true
+            adb shell pm disable com.android.chrome || true
 
-            # -------------------------------------------------------
-            # 2. Force enable Google App
-            # -------------------------------------------------------
+            adb shell am force-stop com.chrome.beta || true
+            adb shell pm disable-user --user 0 com.chrome.beta || true
+
+            adb shell am force-stop com.chrome.dev || true
+            adb shell pm disable-user --user 0 com.chrome.dev || true
+
+            adb shell am force-stop com.chrome.canary || true
+            adb shell pm disable-user --user 0 com.chrome.canary || true
+
+            adb shell am force-stop com.google.android.apps.chrome || true
+            adb shell pm disable-user --user 0 com.google.android.apps.chrome || true
+
+            adb shell am force-stop org.chromium.chrome || true
+            adb shell pm disable-user --user 0 org.chromium.chrome || true
+
+            adb shell am force-stop com.android.browser || true
+            adb shell pm disable-user --user 0 com.android.browser || true
+
+            adb shell am force-stop com.sec.android.app.sbrowser || true
+            adb shell pm disable-user --user 0 com.sec.android.app.sbrowser || true
+
+            adb shell am force-stop org.mozilla.firefox || true
+            adb shell pm disable-user --user 0 org.mozilla.firefox || true
+
+            adb shell am force-stop com.brave.browser || true
+            adb shell pm disable-user --user 0 com.brave.browser || true
+
             echo ">>> Enabling Google App..."
             adb shell pm enable com.google.android.googlequicksearchbox || true
             adb shell pm enable --user 0 com.google.android.googlequicksearchbox || true
 
-            # -------------------------------------------------------
-            # 3. Clear defaults + unlock
-            # -------------------------------------------------------
-            adb shell cmd package set-home-activity com.google.android.googlequicksearchbox/.SearchActivity 2>/dev/null || true
             adb shell input keyevent 82
             adb shell settings put global window_animation_scale 0
             adb shell settings put global transition_animation_scale 0
@@ -89,15 +90,9 @@ jobs:
 
             sleep 6
 
-            # -------------------------------------------------------
-            # 4. Debug: show what is still enabled
-            # -------------------------------------------------------
-            echo "=== Currently enabled packages (browsers / google) ==="
+            echo "=== Currently enabled packages ==="
             adb shell pm list packages -e | grep -Ei 'chrome|browser|googlequicksearchbox|webview' || true
 
-            # -------------------------------------------------------
-            # 5. Run the script
-            # -------------------------------------------------------
             python collect_share_links.py
 
             echo "===== links.txt ====="
