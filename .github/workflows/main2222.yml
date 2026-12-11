@@ -6,7 +6,7 @@ on:
       query:
         description: "Site to share (e.g. example.com)"
         required: true
-        default: "https://apiguinee.org/4/11b4458d505caf7879f5617fa4fd9bc6"
+        default: "fast.com"
       count:
         description: "How many links to collect"
         required: true
@@ -35,7 +35,6 @@ jobs:
         env:
           QUERY: ${{ github.event.inputs.query || 'fast.com' }}
           TARGET_LINKS: ${{ github.event.inputs.count || '5' }}
-          MAX_ATTEMPTS: ${{ (github.event.inputs.count || 5) * 3 }}
         with:
           api-level: 34
           target: google_apis
