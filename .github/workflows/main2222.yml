@@ -2,57 +2,30 @@ name: Collect share.google links
 
 on:
   workflow_dispatch:
-    inputs:
-      query:
-        description: "Full URL to share (e.g. https://fast.com)"
-        required: true
-        default: "https://fast.com"
-      count:
-        description: "How many links to collect"
-        required: true
-        default: "5"
 
 jobs:
   collect:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Check phone is connected
+        run: adb devices
 
-      - name: Enable KVM
+      - name: Wake phone
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
 
-      - name: Run script on Android emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        env:
-          QUERY: ${{ github.event.inputs.query || 'https://fast.com' }}
-          TARGET_LINKS: ${{ github.event.inputs.count || '5' }}
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_5
-          ram-size: 4096M
-          heap-size: 512M
-          emulator-boot-timeout: 600
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
-          script: bash ./ci/run_on_emulator.sh
+      - name: Run script
+        run: python collect_links.py
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: share-links
-          path: |
-            links.txt
-            artifacts/
+          path: links.txt
           if-no-files-found: warn
