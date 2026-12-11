@@ -32,8 +32,8 @@ jobs:
       - name: Run emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
-          target: google_apis
+          api-level: 35
+          target: google_apis_playstore
           arch: x86_64
           profile: pixel_6
           cores: 4
